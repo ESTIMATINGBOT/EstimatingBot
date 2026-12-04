@@ -7,17 +7,28 @@ import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
 
 type Line = { kind: "stock_rebar" | "fabricated_rebar" | "catalog_item" | "unpriced"; description: string; source: string; note: string;
-  size?: number; lengthFt?: number; developedInches?: number; pieces?: number | null; quantity?: number | null; unit?: string };
+  size?: number; lengthFt?: number; developedInches?: number; pieces?: number | null; quantity?: number | null; unit?: string;
+  elementId?: string; inputStatus?: string; category?: "calculated" | "allowance" | "waste" };
+type Reconciliation = { title: string; partial: boolean; partialReasons: string[]; totalLb: number; totalTons: number;
+  bySize: Array<{ size: number; totalLb: number; tons: number }> };
 type Row = { status: "priced" | "needs_quantity" | "not_priced"; basis: string; unitPrice: number | null; billQty: number | null;
   billUnit: string; amount: number | null; reason?: string };
 type Quote = { state: "working" | "ready" | "failed"; revision: number; projectName: string | null; customerName: string | null;
-  lines: Line[] | null; notes: string[]; priced: { rows: Row[]; subtotal: number; tax: number; total: number; openLines: number; pricedAt?: string } | null };
+  lines: Line[] | null; notes: string[]; reconciliation?: Reconciliation | null; report?: { topQuestions?: string[] } | null; priced: { rows: Row[]; subtotal: number; tax: number; total: number; openLines: number; pricedAt?: string } | null };
 
 const API_BASE = "__PORT_5000__".startsWith("__") ? "https://estimatingbot-production.up.railway.app" : "__PORT_5000__";
 const money = (n: number | null | undefined) => n == null ? "—" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const qtyOf = (l: Line) => (l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? l.pieces : l.quantity) ?? null;
 const unitPrice = (r?: Row) => r?.unitPrice == null ? "—" : `${money(r.unitPrice)}${r.billUnit === "lb" ? "/lb" : ""}`;
 const unitOf = (l: Line) => l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? "pcs" : l.unit || "ea";
+
+function Tags({ l }: { l: Line }) {
+  const tags = [l.elementId, l.category === "allowance" ? "Allowance" : l.category === "waste" ? "Waste" : null,
+    l.inputStatus && l.inputStatus !== "EXPLICIT" ? l.inputStatus.charAt(0) + l.inputStatus.slice(1).toLowerCase() : null].filter(Boolean) as string[];
+  if (!tags.length) return null;
+  return <span className="inline-flex flex-wrap gap-1 ml-2 align-middle">{tags.map(t =>
+    <span key={t} className={`text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded border ${/allowance|unresolved|assumed/i.test(t) ? "border-amber-400 text-amber-800" : "border-muted-foreground/30 text-muted-foreground"}`}>{t}</span>)}</span>;
+}
 
 export default function QuotePage() {
   const { token } = useParams<{ token: string }>();
@@ -98,6 +109,12 @@ export default function QuotePage() {
               <Button variant="outline" onClick={() => window.print()} className="print:hidden"><Printer className="w-4 h-4 mr-2" />Print</Button>
             </div>
 
+            {q.reconciliation?.partial && (
+              <div className="border border-amber-300 bg-amber-50 rounded-lg p-3 text-sm" data-testid="quote-partial">
+                <div className="font-bold text-amber-900">{q.reconciliation.title}</div>
+                <ul className="list-disc pl-5 mt-1 text-amber-900">{q.reconciliation.partialReasons.map((r, i) => <li key={i}>{r}</li>)}</ul>
+              </div>
+            )}
             <p className="bg-muted/50 border-l-4 border-[#C8D400] p-3 text-sm">
               <strong>PRELIMINARY ESTIMATE</strong> — For bidding purposes only. Final quantities are subject to a full engineering takeoff upon contract award.
             </p>
@@ -115,7 +132,7 @@ export default function QuotePage() {
                     return (
                       <tr key={i} className={`border-t align-top ${r?.status === "priced" ? "" : "bg-amber-50/60"}`} data-testid={`quote-row-${i}`}>
                         <td className="p-3">
-                          <div className="font-medium">{l.description}</div>
+                          <div className="font-medium">{l.description}<Tags l={l} /></div>
                           {r?.basis && <div className="text-xs text-muted-foreground">{r.basis}</div>}
                           {l.note && <div className="text-xs text-muted-foreground mt-1">Bot note: {l.note}</div>}
                           {r?.status !== "priced" && <div className="text-xs text-amber-800 mt-1">{r?.reason || "Not included in the total."}</div>}
@@ -152,7 +169,7 @@ export default function QuotePage() {
                 return (
                   <div key={i} className={`border rounded-lg p-3 space-y-2 ${r?.status === "priced" ? "" : "bg-amber-50/60"}`}>
                     <div className="flex justify-between gap-3">
-                      <div className="font-medium">{l.description}</div>
+                      <div className="font-medium">{l.description}<Tags l={l} /></div>
                       <div className="font-semibold whitespace-nowrap">{r?.status === "priced" ? money(r.amount) : "Excluded"}</div>
                     </div>
                     {r?.basis && <div className="text-xs text-muted-foreground">{r.basis}</div>}
@@ -189,6 +206,16 @@ export default function QuotePage() {
               <span className="text-xs text-muted-foreground">Prices are live{q.priced?.pricedAt ? ` as of ${new Date(q.priced.pricedAt).toLocaleString()}` : ""} and may change.</span>
             </div>
 
+            {(q.report?.topQuestions?.length ?? 0) > 0 && (
+              <div className="border rounded-lg p-4">
+                <h2 className="font-semibold mb-2">Questions that could change this estimate</h2>
+                <ol className="list-decimal pl-5 text-sm text-muted-foreground space-y-1">{q.report!.topQuestions!.map((n, i) => <li key={i}>{n}</li>)}</ol>
+              </div>
+            )}
+            {q.reconciliation && q.reconciliation.totalLb > 0 && (
+              <p className="text-sm text-muted-foreground">Steel weight: {q.reconciliation.totalLb.toLocaleString("en-US")} lb ({q.reconciliation.totalTons} tons) —{" "}
+                {q.reconciliation.bySize.map(x => `#${x.size} ${x.totalLb.toLocaleString("en-US")} lb`).join(" · ")}</p>
+            )}
             {q.notes?.length > 0 && (
               <div className="border rounded-lg p-4">
                 <h2 className="font-semibold mb-2">How we read your plans</h2>

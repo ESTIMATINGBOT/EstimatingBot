@@ -30,7 +30,7 @@ export function allowUpload(ip: string, now = Date.now(), max = 6, windowMs = 10
   const recent = (hits.get(ip) ?? []).filter(t => now - t < windowMs);
   if (recent.length >= max) { hits.set(ip, recent); return false; }
   recent.push(now); hits.set(ip, recent);
-  if (hits.size > 5000) for (const [k, v] of hits) if (!v.some(t => now - t < windowMs)) hits.delete(k);
+  if (hits.size > 5000) for (const [k, v] of Array.from(hits)) if (!v.some((t: number) => now - t < windowMs)) hits.delete(k);
   return true;
 }
 
@@ -79,15 +79,38 @@ const shell = (inner: string) => `
     </div>
   </div>`;
 
+const csvCell = (v: unknown) => { const t = v == null ? "" : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+/** RCP line-item table (estimating standard section 7) as CSV, from the stored takeoff rows. */
+export function takeoffCsv(q: any): string {
+  const head = ["Element_ID", "Building_Area_Level", "Element_Type", "Source_Sheet_Detail_Revision", "Input_Status", "Category", "Occurrences",
+    "Pieces_Per_Occurrence", "Project_Total_Pieces", "Bar_Size", "Grade", "Length_Per_Piece_ft", "Net_LF", "Calculated_Lap_Hook_Anchorage_LF",
+    "Allowance_LF", "Total_lb", "Kind", "Price_Status", "Unit_Price", "Amount", "Assumptions_Questions"];
+  const rows = (q.lines ?? []).map((l: any, i: number) => {
+    const r = q.priced?.rows?.[i] ?? {};
+    const len = l.kind === "stock_rebar" ? l.lengthFt : l.kind === "fabricated_rebar" ? Math.round(l.developedInches / 12 * 1000) / 1000 : null;
+    const pcs = l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? l.pieces : l.quantity;
+    return [l.elementId, l.area, l.description, l.source, l.inputStatus, l.category, l.occurrences, l.piecesPerOccurrence, pcs,
+      l.size ? `#${l.size}` : null, l.grade, len, l.netLF, l.lapHookLF, l.allowanceLF, l.totalLb, l.kind, r.status, r.unitPrice, r.amount, l.note];
+  });
+  return [head, ...rows].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+const list = (title: string, items: string[] | undefined) => items?.length
+  ? `<p><strong>${esc(title)}</strong></p><ol>${items.map(x => `<li>${esc(x)}</li>`).join("")}</ol>` : "";
+
 export function readyEmails(token: string, c: Customer, q: any) {
   const p = q.priced ?? {};
   const open = Number(p.openLines ?? 0);
+  const rec = q.reconciliation ?? null, rep = q.report ?? {};
+  const partial = rec ? !!rec.partial : true;
+  const title = rec?.title || "PARTIAL QUANTIFIED BUDGET — EXCLUDES LISTED UNRESOLVED SCOPE";
   const link = quoteLink(token);
   const customer = {
     to: c.customerEmail,
     subject: `Your Rebar Estimate — ${c.projectName || "Your project"}`,
     html: shell(`
       <p>Hi ${esc(c.customerName)},</p>
+      ${partial ? `<p style="font-weight:bold;color:#8a5a00;">${esc(title)}</p>` : ""}
       <p>Your instant estimate for <strong>${esc(c.projectName || "your project")}</strong> is ready: <strong>${money(Number(p.total ?? 0))}</strong> including tax for the priced items.</p>
       ${open ? `<p>${open} item${open === 1 ? "" : "s"} could not be counted or matched from the plans. They are listed with our notes and are not included in the total. You can enter quantities and update the quote yourself.</p>` : ""}
       <p><a href="${link}" style="display:inline-block;background:#C8D400;color:#000;padding:12px 20px;font-weight:bold;text-decoration:none;">View and edit your estimate</a></p>
@@ -95,12 +118,30 @@ export function readyEmails(token: string, c: Customer, q: any) {
   };
   const office = {
     to: OFFICE,
-    subject: `[Instant Takeoff] ${c.projectName || "Web plans"} — ${c.customerName} — ${money(Number(p.total ?? 0))}${open ? ` (${open} open)` : ""}`,
-    html: `<h3>Instant Takeoff ready</h3>
+    subject: `[Instant Takeoff] ${c.projectName || "Web plans"} — ${c.customerName} — ${money(Number(p.total ?? 0))}${partial ? " — PARTIAL" : ""}${open ? ` (${open} open)` : ""}`,
+    html: `<p style="font-weight:bold;">${esc(q.label || "GEMINI — INDEPENDENT FIRST-PASS BID TAKEOFF — NOT FOR FABRICATION")}</p>
+      <h3 style="margin:4px 0;">${esc(title)}</h3>
       <p>${esc(c.customerName)} · ${esc(c.customerEmail)} · ${esc(c.customerPhone)}</p>
       <p>Priced lines: ${Number(p.pricedLines ?? 0)} · Open lines: ${open} · Total ${money(Number(p.total ?? 0))}</p>
-      <p><a href="${link}">Open the customer's quote</a> (same view the customer sees).</p>
-      ${(q.notes ?? []).length ? `<p><strong>Bot notes</strong></p><ul>${q.notes.map((n: string) => `<li>${esc(n)}</li>`).join("")}</ul>` : ""}`,
+      ${rec ? `<p>Steel (computed by CoreBuild from the rows): <strong>${Number(rec.totalLb).toLocaleString("en-US")} lb · ${rec.totalTons} tons</strong>
+        (calculated ${Number(rec.byCategory?.calculatedLb ?? 0).toLocaleString("en-US")} · allowance ${Number(rec.byCategory?.allowanceLb ?? 0).toLocaleString("en-US")} · waste ${Number(rec.byCategory?.wasteLb ?? 0).toLocaleString("en-US")} lb)</p>
+      <table style="border-collapse:collapse;font-size:13px;" cellpadding="4" border="1">
+        <tr><th>Size</th><th>lb/ft</th><th>Straight lb</th><th>Fabricated lb</th><th>Total lb</th><th>Tons</th></tr>
+        ${(rec.bySize ?? []).map((x: any) => `<tr><td>#${x.size}</td><td>${x.unitLbFt}</td><td>${x.straightLb}</td><td>${x.fabricatedLb}</td><td>${x.totalLb}</td><td>${x.tons}</td></tr>`).join("")}
+      </table>` : ""}
+      ${list("Why this is partial", rec?.partialReasons)}
+      ${list("Arithmetic checks that failed (review these rows)", (rec?.checks ?? []).map((x: any) => `Row ${x.line + 1}: ${x.issue}`))}
+      ${list("Top unresolved questions", rep.topQuestions)}
+      ${list("Largest allowances", (rep.largestAllowances ?? []).map((x: any) => `${x.item}: ${x.lb} lb — ${x.basis}`))}
+      ${list("Incomplete packages", rep.incompletePackages)}
+      ${list("Check before a firm quote", rep.firmQuoteChecks)}
+      ${list("Conflicts", rep.conflicts)}
+      ${list("Referenced sheets not supplied", rep.missingReferences)}
+      ${list("Listed separately from rebar weight", (rep.separateItems ?? []).map((x: any) => `${x.item}${x.quantity ? ` — ${x.quantity}` : ""}${x.note ? ` (${x.note})` : ""}`))}
+      <p>Coverage: ${(rep.coverage ?? []).filter((x: any) => x.status === "COMPLETE").length} of ${(rep.coverage ?? []).length} sheets complete · ${(rep.documentRegister ?? []).length} pages registered.</p>
+      <p><a href="${link}">Open the customer's quote</a> (same view the customer sees). The full line-item table is attached as CSV.</p>
+      ${list("Bot notes", q.notes)}`,
+    attachments: [{ filename: `RCP_Takeoff_${(c.projectName || "web_plans").replace(/[^a-zA-Z0-9]+/g, "_").slice(0, 60)}.csv`, content: takeoffCsv(q), contentType: "text/csv" }],
   };
   return { customer, office };
 }
