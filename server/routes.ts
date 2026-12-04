@@ -10,6 +10,7 @@ import http from "http";
 import { spawn, execSync } from "child_process";
 import nodemailer from "nodemailer";
 import { storage } from "./storage";
+import { allowUpload, clientIp, instantTakeoffEnabled, registerInstantTakeoffRoutes, startInstantTakeoff, watchAndNotify } from "./instant-takeoff";
 
 // ── EMAIL CONFIG ────────────────────────────────────────────────────────────
 // Uses Gmail SMTP via env vars: GMAIL_USER, GMAIL_APP_PASSWORD
@@ -218,6 +219,8 @@ export async function registerRoutes(httpServer: Server, app: Express) {
   });
 
   // Submit plan for bid
+  registerInstantTakeoffRoutes(app);
+
   app.post("/api/bids", upload.array("planFile", 20), async (req, res) => {
     const { customerName, customerEmail, customerPhone, projectName, planUrl } = req.body;
     const uploadedFiles = (req.files as Express.Multer.File[]) || [];
@@ -227,6 +230,29 @@ export async function registerRoutes(httpServer: Server, app: Express) {
     }
     if (uploadedFiles.length === 0 && !planUrl) {
       return res.status(400).json({ error: "A PDF plan file or link is required" });
+    }
+
+    // Instant Takeoff (CoreBuild + Gemini) for direct PDF uploads up to 100 MB. Links and larger sets keep the existing path.
+    const uploadBytes = uploadedFiles.reduce((n, f) => n + f.size, 0);
+    if (instantTakeoffEnabled() && uploadedFiles.length > 0 && uploadedFiles.length <= 10 && uploadBytes <= 100 * 1024 * 1024) {
+      const cleanup = () => uploadedFiles.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
+      if (!allowUpload(clientIp(req))) {
+        cleanup();
+        return res.status(429).json({ error: "Too many plan uploads. Please try again in a few minutes." });
+      }
+      const customer = { customerName, customerEmail, customerPhone, projectName: projectName || "" };
+      try {
+        const quoteToken = await startInstantTakeoff(uploadedFiles, customer);
+        cleanup();
+        res.json({ quoteToken, status: "processing" });
+        watchAndNotify(quoteToken, customer, getTransporter())
+          .then(state => console.log(`[INSTANT] ${projectName || "web plans"}: ${state}`))
+          .catch(e => console.error("[INSTANT] notify failed:", e?.message));
+        return;
+      } catch (e: any) {
+        // CoreBuild unavailable: fall through to the existing takeoff so the customer is never turned away.
+        console.error("[INSTANT] start failed, using existing takeoff:", e?.message);
+      }
     }
 
     const fileLabel = uploadedFiles.length > 1
