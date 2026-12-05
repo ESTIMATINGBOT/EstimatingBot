@@ -10,7 +10,7 @@ import http from "http";
 import { spawn, execSync } from "child_process";
 import nodemailer from "nodemailer";
 import { storage } from "./storage";
-import { allowUpload, clientIp, instantTakeoffEnabled, registerInstantTakeoffRoutes, startInstantTakeoff, watchAndNotify } from "./instant-takeoff";
+import { allowUpload, clientIp, downloadPlanLink, esc, INSTANT_MAX_BYTES, INSTANT_MAX_FILES, instantTakeoffEnabled, PlanLinkError, registerInstantTakeoffRoutes, startInstantTakeoff, watchAndNotify } from "./instant-takeoff";
 
 // ── EMAIL CONFIG ────────────────────────────────────────────────────────────
 // Uses Gmail SMTP via env vars: GMAIL_USER, GMAIL_APP_PASSWORD
@@ -232,27 +232,58 @@ export async function registerRoutes(httpServer: Server, app: Express) {
       return res.status(400).json({ error: "A PDF plan file or link is required" });
     }
 
-    // Instant Takeoff (CoreBuild plan reader) for direct PDF uploads up to 100 MB. Links and larger sets keep the existing path.
-    const uploadBytes = uploadedFiles.reduce((n, f) => n + f.size, 0);
-    if (instantTakeoffEnabled() && uploadedFiles.length > 0 && uploadedFiles.length <= 10 && uploadBytes <= 100 * 1024 * 1024) {
-      const cleanup = () => uploadedFiles.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
+    // Instant Takeoff (CoreBuild plan reader) handles every submission when enabled: uploads of any size up to 400 MB total
+    // (CoreBuild splits big files) and Google Drive / Dropbox / OneDrive / direct PDF links. The old takeoff runs only when it is off.
+    if (instantTakeoffEnabled()) {
+      const plans: Array<{ path: string; originalname: string }> = uploadedFiles.map(f => ({ path: f.path, originalname: f.originalname }));
+      const cleanup = () => plans.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
+      const customer = { customerName, customerEmail, customerPhone, projectName: projectName || "" };
       if (!allowUpload(clientIp(req))) {
         cleanup();
         return res.status(429).json({ error: "Too many plan uploads. Please try again in a few minutes." });
       }
-      const customer = { customerName, customerEmail, customerPhone, projectName: projectName || "" };
+      const uploadBytes = uploadedFiles.reduce((n, f) => n + f.size, 0);
+      if (uploadedFiles.length > INSTANT_MAX_FILES || uploadBytes > INSTANT_MAX_BYTES) {
+        cleanup();
+        return res.status(400).json({ error: "That's more than we can read at once (20 files / 400 MB). Please upload the structural and foundation sheets only." });
+      }
+      if (!plans.length && planUrl) {
+        const dest = path.join(os.tmpdir(), `rcp_link_${Date.now()}_${Math.random().toString(36).slice(2)}.pdf`);
+        try {
+          const { name } = await downloadPlanLink(String(planUrl), dest);
+          plans.push({ path: dest, originalname: name });
+        } catch (e: any) {
+          console.warn("[INSTANT] link download failed:", e?.message);
+          return res.status(400).json({ error: e instanceof PlanLinkError ? e.message : "We couldn't download that link. Please upload the PDF instead." });
+        }
+      }
       try {
-        const quoteToken = await startInstantTakeoff(uploadedFiles, customer);
+        const quoteToken = await startInstantTakeoff(plans, customer);
         cleanup();
         res.json({ quoteToken, status: "processing" });
         watchAndNotify(quoteToken, customer, getTransporter())
           .then(state => console.log(`[INSTANT] ${projectName || "web plans"}: ${state}`))
           .catch(e => console.error("[INSTANT] notify failed:", e?.message));
-        return;
       } catch (e: any) {
-        // CoreBuild unavailable: fall through to the existing takeoff so the customer is never turned away.
-        console.error("[INSTANT] start failed, using existing takeoff:", e?.message);
+        // Plan reader unavailable: the office takes it from here (with the plans attached when they fit in an email).
+        console.error("[INSTANT] start failed, sending to the office:", e?.message);
+        const label = plans.map(f => f.originalname).join(", ") || String(planUrl || "plan-link");
+        const bid = storage.createBid({ customerName, customerEmail, customerPhone, projectName: projectName || "", originalFilename: label, createdAt: new Date().toISOString() });
+        storage.updateBidStatus(bid.id, "failed", "We received your plans. Our estimating team will prepare your estimate and follow up within 1 business day.");
+        res.json({ bidId: bid.id, status: "processing" });
+        const attachBytes = plans.reduce((n, f) => { try { return n + fs.statSync(f.path).size; } catch { return n; } }, 0);
+        getTransporter().sendMail({
+          from: `"RCP Website Bot" <${process.env.GMAIL_USER}>`,
+          to: "Office@RebarConcreteProducts.com",
+          subject: `[Manual Takeoff Needed] ${customerName} — ${projectName || "unnamed project"}`,
+          html: `<p>Instant Takeoff couldn't start for this web submission. Please prepare the estimate and follow up.</p>
+            <p><b>Customer:</b> ${esc(customerName)}<br><b>Email:</b> ${esc(customerEmail)}<br><b>Phone:</b> ${esc(customerPhone)}<br>
+            <b>Project:</b> ${esc(projectName || "—")}</p><p><b>Plans:</b> ${esc(label)}${planUrl ? `<br><b>Link:</b> ${esc(planUrl)}` : ""}</p>
+            ${attachBytes > 20 * 1024 * 1024 ? "<p>The plans are too large to attach; use the link or ask the customer to resend.</p>" : ""}`,
+          attachments: attachBytes <= 20 * 1024 * 1024 ? plans.map(f => ({ filename: f.originalname, path: f.path })) : [],
+        }).catch(err => console.error("[INSTANT] office email failed:", err?.message)).finally(cleanup);
       }
+      return;
     }
 
     const fileLabel = uploadedFiles.length > 1

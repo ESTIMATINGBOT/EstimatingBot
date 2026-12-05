@@ -6,6 +6,8 @@
 import type { Express, Request, Response } from "express";
 import express from "express";
 import fs from "fs";
+import dns from "node:dns/promises";
+import net from "node:net";
 import os from "os";
 import multer from "multer";
 import type { Transporter } from "nodemailer";
@@ -21,7 +23,7 @@ const questionText = (x: any) => typeof x === "string" ? x : String(x?.question 
 
 export const instantTakeoffEnabled = () => process.env.INSTANT_TAKEOFF === "true";
 
-const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+export const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 const money = (n: number) => `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 export const quoteLink = (token: string) => `${PUBLIC_URL()}/#/quote/${token}`;
 
@@ -48,8 +50,92 @@ function partnerHeaders(): Record<string, string> {
   return key ? { "x-plan-takeoff-key": key } : {};
 }
 
+export const INSTANT_MAX_FILES = 20;
+export const INSTANT_MAX_BYTES = 400 * 1024 * 1024;
+
+/** Share link -> direct download URL. Google Drive's usercontent host with confirm=t skips the large-file scan page. */
+export function directPlanUrl(raw: string): string {
+  const u = raw.trim();
+  const drive = u.match(/drive\.google\.com\/(?:file\/d\/|open\?id=|uc\?(?:[^#]*&)?id=)([\w-]{10,})/);
+  if (drive) return `https://drive.usercontent.google.com/download?id=${drive[1]}&export=download&confirm=t`;
+  if (/^https?:\/\/([\w-]+\.)?dropbox\.com\//i.test(u)) {
+    const url = new URL(u); url.searchParams.delete("dl"); url.searchParams.set("dl", "1"); return url.toString();
+  }
+  if (/^https?:\/\/(1drv\.ms|onedrive\.live\.com)\//i.test(u)) return `https://api.onedrive.com/v1.0/shares/u!${Buffer.from(u).toString("base64url")}/root/content`;
+  return u;
+}
+
+export class PlanLinkError extends Error {}
+
+/** True for loopback, private, link-local, CGNAT, multicast and other non-public addresses (IPv4 and IPv6). */
+export function isPrivateIp(ip: string): boolean {
+  const v4 = ip.startsWith("::ffff:") ? ip.slice(7) : ip;
+  if (net.isIPv4(v4)) {
+    const [a, b] = v4.split(".").map(Number);
+    return a === 0 || a === 10 || a === 127 || a >= 224 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || (a === 192 && b === 0) || (a === 198 && (b === 18 || b === 19));
+  }
+  const x = ip.toLowerCase();
+  return x === "::" || x === "::1" || /^f[cd]/.test(x) || /^fe[89ab]/.test(x) || x.startsWith("ff") || x.startsWith("64:ff9b:") || !net.isIPv6(x);
+}
+
+async function assertPublicUrl(url: URL, lookup: (h: string) => Promise<Array<{ address: string }>> = h => dns.lookup(h, { all: true, verbatim: true })) {
+  if (!/^https?:$/.test(url.protocol) || url.username || url.password) throw new PlanLinkError("That link isn't a public web address.");
+  if (url.port && !["80", "443"].includes(url.port)) throw new PlanLinkError("That link isn't a public web address.");
+  const host = url.hostname.replace(/^\[|\]$/g, "");
+  if (/(^|\.)(localhost|internal|local)$/i.test(host)) throw new PlanLinkError("That link isn't a public web address.");
+  const addrs = net.isIP(host) ? [{ address: host }] : await lookup(host).catch(() => { throw new PlanLinkError("We couldn't find that website. Please check the link."); });
+  if (!addrs.length || addrs.some(a => isPrivateIp(a.address))) throw new PlanLinkError("That link isn't a public web address.");
+}
+
+/** Download a plan link to disk. Only real PDFs are accepted; sharing pages and folders are refused with a clear message. */
+export async function downloadPlanLink(raw: string, dest: string, maxBytes = INSTANT_MAX_BYTES, timeoutMs = 240_000): Promise<{ name: string; size: number }> {
+  let url: URL;
+  try { url = new URL(directPlanUrl(raw)); } catch { throw new PlanLinkError("That link isn't a valid web address."); }
+  // Follow redirects by hand so every hop is checked against private / internal addresses.
+  let r: globalThis.Response | null = null;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  for (let hop = 0; hop <= 5; hop++) {
+    await assertPublicUrl(url);
+    r = await fetch(url, { redirect: "manual", headers: { "User-Agent": "Mozilla/5.0 (RCP Estimating)" }, signal: deadline })
+      .catch(() => { throw new PlanLinkError("We couldn't reach that link. Please check it and try again, or upload the PDF."); });
+    const loc = r.status >= 300 && r.status < 400 ? r.headers.get("location") : null;
+    if (!loc) break;
+    await r.body?.cancel().catch(() => {});
+    try { url = new URL(loc, url); } catch { throw new PlanLinkError("That link redirects somewhere we can't open."); }
+    if (hop === 5) throw new PlanLinkError("That link redirects too many times. Please upload the PDF instead.");
+  }
+  if (!r) throw new PlanLinkError("We couldn't reach that link.");
+  if (!r.ok || !r.body) throw new PlanLinkError(`That link didn't share a file (error ${r.status}). Make sure sharing is set to "Anyone with the link", or upload the PDF.`);
+  const len = Number(r.headers.get("content-length") || 0);
+  if (len > maxBytes) throw new PlanLinkError("That plan set is over 400 MB. Please share just the structural and foundation sheets.");
+  const out = fs.createWriteStream(dest);
+  let size = 0, head = Buffer.alloc(0);
+  try {
+    for await (const chunk of r.body as any as AsyncIterable<Uint8Array>) {
+      size += chunk.length;
+      if (head.length < 5) head = Buffer.concat([head, Buffer.from(chunk)]).subarray(0, 5);
+      if (head.length >= 5 && head.toString() !== "%PDF-") throw new PlanLinkError("That link opens a web page or folder, not a PDF. Please share a link to the PDF file itself, or upload it.");
+      if (size > maxBytes) throw new PlanLinkError("That plan set is over 400 MB. Please share just the structural and foundation sheets.");
+      if (!out.write(chunk)) await new Promise<void>(res => out.once("drain", () => res()));
+    }
+    await new Promise<void>((res, rej) => out.end((e?: Error | null) => e ? rej(e) : res()));
+  } catch (e) {
+    out.destroy(); await fs.promises.unlink(dest).catch(() => {});
+    if (e instanceof PlanLinkError) throw e;
+    throw new PlanLinkError("The download from that link didn't finish. Please try again, or upload the PDF.");
+  }
+  if (head.toString() !== "%PDF-") { await fs.promises.unlink(dest).catch(() => {}); throw new PlanLinkError("That link didn't open a PDF. Please share a link to the PDF file itself, or upload it."); }
+  const cd = r.headers.get("content-disposition") || "";
+  const fromHeader = cd.match(/filename\*=UTF-8''([^;]+)/i)?.[1] || cd.match(/filename="?([^";]+)"?/i)?.[1];
+  const fromPath = decodeURIComponent(url.pathname.split("/").pop() || "");
+  let name = (fromHeader ? decodeURIComponent(fromHeader) : /\.pdf$/i.test(fromPath) ? fromPath : "plans.pdf").slice(0, 160);
+  if (!/\.pdf$/i.test(name)) name += ".pdf";
+  return { name, size };
+}
+
 /** Send uploaded PDFs to CoreBuild. Returns the private quote token. */
-export async function startInstantTakeoff(files: Express.Multer.File[], c: Customer): Promise<string> {
+export async function startInstantTakeoff(files: Array<{ path: string; originalname: string }>, c: Customer): Promise<string> {
   const form = new FormData();
   form.set("companyId", COMPANY_ID());
   form.set("customerName", c.customerName);
@@ -57,7 +143,8 @@ export async function startInstantTakeoff(files: Express.Multer.File[], c: Custo
   form.set("customerPhone", c.customerPhone);
   form.set("projectName", c.projectName);
   form.set("source", "website");
-  for (const f of files) form.append("plans", new Blob([await fs.promises.readFile(f.path)], { type: "application/pdf" }), f.originalname);
+  // openAsBlob streams from disk, so large sets aren't held in memory.
+  for (const f of files) form.append("plans", await fs.openAsBlob(f.path, { type: "application/pdf" }), f.originalname);
   const r = await fetch(`${COREBUILD()}/api/plan-takeoff`, { method: "POST", body: form, headers: partnerHeaders() });
   const body: any = await r.json().catch(() => ({}));
   if (r.status !== 202 || typeof body.token !== "string" || !TOKEN.test(body.token)) {
@@ -263,7 +350,8 @@ export function registerInstantTakeoffRoutes(app: Express, transporter?: () => T
       form.set("revision", String(req.body?.revision ?? ""));
       form.set("answers", JSON.stringify(answers));
       if (comment) form.set("comment", comment);
-      for (const f of files) form.append("plans", new Blob([await fs.promises.readFile(f.path)], { type: "application/pdf" }), f.originalname);
+      // openAsBlob streams from disk, so large sets aren't held in memory.
+  for (const f of files) form.append("plans", await fs.openAsBlob(f.path, { type: "application/pdf" }), f.originalname);
       const r = await fetch(`${COREBUILD()}/api/plan-takeoff/quote/answers`, { method: "POST", body: form, headers: { Authorization: `Bearer ${t}`, ...partnerHeaders() } });
       const text = await r.text();
       res.status(r.status).type("application/json").send(text || "{}");

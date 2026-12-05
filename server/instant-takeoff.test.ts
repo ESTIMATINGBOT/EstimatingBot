@@ -89,3 +89,16 @@ test("answer re-run: customer and office get the update with answers and row cha
   assert.match(sent[1].subject, /NEEDS REVIEW/);
   assert.match(sent[1].html, /call me/);
 });
+
+test("plan share links become direct PDF downloads; private addresses are refused", async () => {
+  const { directPlanUrl, downloadPlanLink, PlanLinkError } = await import("./instant-takeoff");
+  assert.equal(directPlanUrl("https://drive.google.com/file/d/1AbCdEfGhIjKlMnOp/view?usp=sharing"), "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOp&export=download&confirm=t");
+  assert.equal(directPlanUrl("https://drive.google.com/open?id=1AbCdEfGhIjKlMnOp"), "https://drive.usercontent.google.com/download?id=1AbCdEfGhIjKlMnOp&export=download&confirm=t");
+  assert.equal(directPlanUrl("https://www.dropbox.com/scl/fi/abc/Plans.pdf?rlkey=xyz&dl=0"), "https://www.dropbox.com/scl/fi/abc/Plans.pdf?rlkey=xyz&dl=1");
+  assert.equal(directPlanUrl("https://example.com/plans.pdf"), "https://example.com/plans.pdf");
+  const { isPrivateIp } = await import("./instant-takeoff");
+  for (const ip of ["127.0.0.1", "10.1.2.3", "172.20.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "::1", "fd12::1", "fe80::1", "::ffff:10.0.0.1"]) assert.equal(isPrivateIp(ip), true, ip);
+  for (const ip of ["8.8.8.8", "142.250.80.46", "2607:f8b0:4004:800::200e"]) assert.equal(isPrivateIp(ip), false, ip);
+  for (const u of ["http://127.0.0.1/x.pdf", "http://localhost/x.pdf", "http://10.0.0.5/x.pdf", "http://[::1]/x.pdf", "http://169.254.169.254/latest", "http://db.railway.internal/x", "https://example.com:8443/x.pdf", "ftp://example.com/x.pdf", "not a url"])
+    await assert.rejects(downloadPlanLink(u, "/tmp/never.pdf"), PlanLinkError);
+});
