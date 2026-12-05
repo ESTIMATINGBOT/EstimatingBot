@@ -8,12 +8,18 @@ import { useToast } from "@/hooks/use-toast";
 
 type Line = { kind: "stock_rebar" | "fabricated_rebar" | "catalog_item" | "unpriced"; description: string; source: string; note: string;
   size?: number; lengthFt?: number; developedInches?: number; pieces?: number | null; quantity?: number | null; unit?: string;
-  elementId?: string; inputStatus?: string; category?: "calculated" | "allowance" | "waste" };
+  elementId?: string; inputStatus?: string; category?: "calculated" | "allowance" | "waste"; package?: Pkg; bendType?: "STR" | "STK" | "LB" | "HB" };
+type Pkg = "1A" | "1B" | "2" | "other";
+const PKG_ORDER: Pkg[] = ["1A", "1B", "2", "other"];
+const PKG_LABEL: Record<Pkg, string> = { "1A": "Package 1A — Building Foundation & Slab", "1B": "Package 1B — Masonry (CMU) Reinforcing", "2": "Package 2 — Sitework Concrete", other: "Other items" };
+const BEND_LABEL = { STR: "Straight", STK: "20' stock", LB: "Light bend", HB: "Heavy bend" } as const;
+const pkgOf = (v: unknown): Pkg => v === "1A" || v === "1B" || v === "2" ? v : "other";
 type Reconciliation = { title: string; partial: boolean; partialReasons: string[]; totalLb: number; totalTons: number;
-  bySize: Array<{ size: number; totalLb: number; tons: number }> };
+  bySize: Array<{ size: number; totalLb: number; tons: number }>;
+  byPackage?: Array<{ package: Pkg; label: string; LB: number; HB: number; STK: number; STR: number; totalLb: number; tons: number }> };
 type Row = { status: "priced" | "needs_quantity" | "not_priced"; basis: string; unitPrice: number | null; billQty: number | null;
   billUnit: string; amount: number | null; reason?: string };
-type Question = string | { question: string; options?: string[]; needs?: "answer" | "sheet"; sheet?: string };
+type Question = string | { question: string; options?: string[]; needs?: "answer" | "sheet" | "screenshot"; sheet?: string; instructions?: string; package?: Pkg; impactLb?: number | null };
 type Answer = { question: string; answer: string; at?: string };
 type Quote = { state: "working" | "ready" | "failed"; revision: number; projectName: string | null; customerName: string | null;
   answers?: Answer[]; updatesLeft?: number; updateFailed?: boolean;
@@ -28,7 +34,7 @@ const asQ = (x: Question) => typeof x === "string" ? { question: x, options: [] 
 const unitOf = (l: Line) => l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? "pcs" : l.unit || "ea";
 
 function Tags({ l }: { l: Line }) {
-  const tags = [l.elementId, l.category === "allowance" ? "Allowance" : l.category === "waste" ? "Waste" : null,
+  const tags = [l.elementId, l.bendType ? BEND_LABEL[l.bendType] : null, l.category === "allowance" ? "Allowance" : l.category === "waste" ? "Waste" : null,
     l.inputStatus && l.inputStatus !== "EXPLICIT" ? l.inputStatus.charAt(0) + l.inputStatus.slice(1).toLowerCase() : null].filter(Boolean) as string[];
   if (!tags.length) return null;
   return <span className="inline-flex flex-wrap gap-1 ml-2 align-middle">{tags.map(t =>
@@ -43,6 +49,7 @@ export default function QuotePage() {
   const [edits, setEdits] = useState<Record<number, string>>({});
   const [answers, setAnswers] = useState<Record<number, string>>({});
   const [sheets, setSheets] = useState<File[]>([]);
+  const [itemFiles, setItemFiles] = useState<Record<number, File[]>>({});
   const [comment, setComment] = useState("");
 
   const quote = useQuery<Quote | null>({
@@ -57,11 +64,23 @@ export default function QuotePage() {
   });
   const q = quote.data;
 
-  useEffect(() => { setEdits({}); setAnswers({}); setSheets([]); setComment(""); }, [q?.revision]);
+  useEffect(() => { setEdits({}); setAnswers({}); setSheets([]); setItemFiles({}); setComment(""); }, [q?.revision]);
   const questions = (q?.report?.topQuestions ?? []).map(asQ).filter(x => x.question);
   const missing = q?.report?.missingReferences ?? [];
-  const filled = questions.flatMap((x, i) => answers[i]?.trim() ? [{ question: x.question, answer: answers[i].trim() }] : []);
-  const sheetBytes = sheets.reduce((n, f) => n + f.size, 0);
+  // A file attached to a checklist item is named after that item so the re-read knows what it answers.
+  const attached = Object.entries(itemFiles).flatMap(([i, fs]) => fs.map(f => ({ i: Number(i), f })));
+  const filled = questions.flatMap((x, i) => {
+    const typed = answers[i]?.trim(), files = itemFiles[i] ?? [];
+    const answer = [typed, files.length ? `Attached: ${files.map(f => f.name).join(", ")}` : ""].filter(Boolean).join(" — ");
+    return answer ? [{ question: x.question.slice(0, 600), answer: answer.slice(0, 1000) }] : [];
+  });
+  const allFiles = [...sheets, ...attached.map(a => a.f)];
+  const sheetBytes = allFiles.reduce((n, f) => n + f.size, 0);
+  const groups = PKG_ORDER.map(pkg => ({ pkg, idx: (q?.lines ?? []).flatMap((l, i) => pkgOf(l.package) === pkg ? [i] : []) })).filter(g => g.idx.length);
+  const showGroups = groups.length > 1 || (groups[0] && groups[0].pkg !== "other");
+  const groupSubtotal = (idx: number[]) => idx.reduce((n, i) => n + (q?.priced?.rows[i]?.status === "priced" ? q.priced.rows[i].amount ?? 0 : 0), 0);
+  const qGroups = PKG_ORDER.map(pkg => ({ pkg, items: questions.flatMap((x, i) => pkgOf(x.package) === pkg ? [{ x, i }] : []) })).filter(g => g.items.length);
+  const pkgTons = (pkg: Pkg) => q?.reconciliation?.byPackage?.find(b => b.package === pkg);
 
   const send = useMutation({
     mutationFn: async () => {
@@ -70,6 +89,7 @@ export default function QuotePage() {
       form.set("answers", JSON.stringify(filled));
       if (comment.trim()) form.set("comment", comment.trim());
       sheets.forEach(f => form.append("plans", f, f.name));
+      attached.forEach(({ i, f }) => form.append("plans", f, `Checklist ${i + 1} - ${questions[i]?.sheet || "item"} - ${f.name}`.slice(0, 200)));
       const r = await fetch(`${API_BASE}/api/instant-takeoff/quote/answers`, { method: "POST", headers: auth, body: form });
       const body = await r.json().catch(() => ({}));
       if (r.status !== 202) throw new Error(body.error || "Could not send your answers. Please call us.");
@@ -159,8 +179,13 @@ export default function QuotePage() {
                 <thead className="bg-muted/60 text-left">
                   <tr><th className="p-3">Item</th><th className="p-3 w-36">Quantity</th><th className="p-3 text-right">Unit price</th><th className="p-3 text-right">Amount</th></tr>
                 </thead>
-                <tbody>
-                  {(q.lines ?? []).map((l, i) => {
+                {groups.map(g => (
+                <tbody key={g.pkg} data-testid={`quote-package-${g.pkg}`}>
+                  {showGroups && (
+                    <tr className="bg-black text-white"><td colSpan={4} className="p-2 px-3 font-semibold">{PKG_LABEL[g.pkg]}
+                      {pkgTons(g.pkg) && <span className="ml-2 font-normal text-[#C8D400] text-xs">{pkgTons(g.pkg)!.totalLb.toLocaleString("en-US")} lb · {pkgTons(g.pkg)!.tons} tons</span>}</td></tr>
+                  )}
+                  {g.idx.map(i => { const l = q.lines![i];
                     const r = q.priced?.rows[i];
                     const editable = l.kind !== "unpriced" && r?.status !== "not_priced";
                     const current = qtyOf(l);
@@ -187,7 +212,10 @@ export default function QuotePage() {
                       </tr>
                     );
                   })}
+                  {showGroups && <tr className="border-t bg-muted/20"><td colSpan={3} className="p-2 px-3 text-right text-sm">{PKG_LABEL[g.pkg].split(" — ")[0]} subtotal (priced items)</td>
+                    <td className="p-2 px-3 text-right font-semibold" data-testid={`quote-subtotal-${g.pkg}`}>{money(groupSubtotal(g.idx))}</td></tr>}
                 </tbody>
+                ))}
                 <tfoot className="border-t bg-muted/30">
                   <tr><td colSpan={3} className="p-3 text-right">Subtotal</td><td className="p-3 text-right">{money(q.priced?.subtotal)}</td></tr>
                   <tr><td colSpan={3} className="p-3 text-right">Sales tax</td><td className="p-3 text-right">{money(q.priced?.tax)}</td></tr>
@@ -197,7 +225,9 @@ export default function QuotePage() {
             </div>
 
             <div className="sm:hidden space-y-3">
-              {(q.lines ?? []).map((l, i) => {
+              {groups.map(g => (<div key={g.pkg} className="space-y-3">
+              {showGroups && <div className="bg-black text-white rounded-md px-3 py-2 text-sm font-semibold flex justify-between gap-2"><span>{PKG_LABEL[g.pkg]}</span><span className="text-[#C8D400] whitespace-nowrap">{money(groupSubtotal(g.idx))}</span></div>}
+              {g.idx.map(i => { const l = q.lines![i];
                 const r = q.priced?.rows[i];
                 const editable = l.kind !== "unpriced" && r?.status !== "not_priced";
                 const current = qtyOf(l);
@@ -221,6 +251,7 @@ export default function QuotePage() {
                   </div>
                 );
               })}
+              </div>))}
               <div className="border rounded-lg p-3 text-sm space-y-1">
                 <div className="flex justify-between"><span>Subtotal</span><span>{money(q.priced?.subtotal)}</span></div>
                 <div className="flex justify-between"><span>Sales tax</span><span>{money(q.priced?.tax)}</span></div>
@@ -244,37 +275,66 @@ export default function QuotePage() {
             {(questions.length > 0 || missing.length > 0) && (
               <div className="border-2 border-[#C8D400] rounded-lg p-4 space-y-4" data-testid="quote-needs">
                 <div>
-                  <h2 className="font-semibold text-lg">What we need to finish your estimate</h2>
-                  <p className="text-sm text-muted-foreground">Answer what you can and attach any missing sheets. We'll re-read your plans and update the estimate.</p>
+                  <h2 className="font-semibold text-lg">To complete your estimate</h2>
+                  <p className="text-sm text-muted-foreground">Work through this checklist: answer the questions, upload the sheets we're missing, and take zoomed-in screenshots where we couldn't read a detail. We'll re-read your plans with everything you send and update the estimate. Items are listed by how much steel they affect.</p>
                 </div>
                 {missing.length > 0 && (
                   <div>
-                    <h3 className="text-sm font-semibold mb-1">Sheets or details we need</h3>
+                    <h3 className="text-sm font-semibold mb-1">Sheets or details referenced in your plans but not included</h3>
                     <ul className="list-disc pl-5 text-sm space-y-0.5">{missing.map((m, i) => <li key={i}>{m}</li>)}</ul>
                   </div>
                 )}
-                {questions.length > 0 && (
-                  <ol className="space-y-4">
-                    {questions.map((x, i) => (
-                      <li key={i} className="text-sm" data-testid={`quote-question-${i}`}>
-                        <div className="font-medium">{i + 1}. {x.question}</div>
-                        {x.needs === "sheet" && x.sheet && <div className="text-xs text-muted-foreground mt-0.5">Or attach: {x.sheet}</div>}
-                        <div className="flex flex-wrap gap-2 mt-2 print:hidden">
-                          {(x.options ?? []).map(o => (
-                            <button key={o} type="button" onClick={() => setAnswers(a => ({ ...a, [i]: a[i] === o ? "" : o }))}
-                              className={`px-3 py-1.5 rounded-full border text-sm ${answers[i] === o ? "bg-[#C8D400] border-[#C8D400] text-black font-semibold" : "border-muted-foreground/30 hover:border-black"}`}>{o}</button>
-                          ))}
-                        </div>
-                        <Input className="mt-2 print:hidden" placeholder={(x.options ?? []).length ? "Or type your answer" : "Type your answer"} maxLength={1000}
-                          value={answers[i] ?? ""} onChange={e => setAnswers(a => ({ ...a, [i]: e.target.value }))} aria-label={`Answer to question ${i + 1}`} />
-                      </li>
-                    ))}
-                  </ol>
-                )}
+                {qGroups.map(g => (
+                  <div key={g.pkg} className="space-y-3" data-testid={`quote-checklist-${g.pkg}`}>
+                    {(qGroups.length > 1 || g.pkg !== "other") && <h3 className="text-sm font-bold uppercase tracking-wide border-b pb-1">{PKG_LABEL[g.pkg]}</h3>}
+                    <ol className="space-y-4">
+                      {g.items.map(({ x, i }) => {
+                        const done = !!answers[i]?.trim() || (itemFiles[i]?.length ?? 0) > 0;
+                        const upload = x.needs === "screenshot" || x.needs === "sheet";
+                        return (
+                        <li key={i} className={`text-sm border rounded-md p-3 ${done ? "border-[#C8D400] bg-[#C8D400]/10" : ""}`} data-testid={`quote-question-${i}`}>
+                          <div className="flex flex-wrap items-start gap-2">
+                            <span className={`mt-0.5 w-4 h-4 shrink-0 rounded-sm border-2 ${done ? "bg-[#C8D400] border-[#C8D400]" : "border-muted-foreground/50"}`} aria-hidden />
+                            <div className="flex-1 min-w-0">
+                              <div className="font-medium">{i + 1}. {x.question}
+                                <span className="ml-2 text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded border border-muted-foreground/30 text-muted-foreground align-middle">
+                                  {x.needs === "screenshot" ? "Screenshot" : x.needs === "sheet" ? "Upload sheet" : "Question"}</span>
+                                {x.impactLb ? <span className="ml-1 text-[10px] text-muted-foreground align-middle">≈ {Math.round(x.impactLb).toLocaleString("en-US")} lb</span> : null}
+                              </div>
+                              {x.instructions && <div className="text-sm text-muted-foreground mt-1">{x.instructions}</div>}
+                              {!x.instructions && upload && x.sheet && <div className="text-sm text-muted-foreground mt-1">{x.needs === "screenshot" ? `Zoom in on ${x.sheet} until the text is readable and upload a screenshot.` : `Upload ${x.sheet}.`}</div>}
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap gap-2 mt-2 print:hidden">
+                            {(x.options ?? []).map(o => (
+                              <button key={o} type="button" onClick={() => setAnswers(a => ({ ...a, [i]: a[i] === o ? "" : o }))}
+                                className={`px-3 py-1.5 rounded-full border text-sm ${answers[i] === o ? "bg-[#C8D400] border-[#C8D400] text-black font-semibold" : "border-muted-foreground/30 hover:border-black"}`}>{o}</button>
+                            ))}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2 mt-2 print:hidden">
+                            <Input className="flex-1 min-w-[12rem]" placeholder={upload ? "Add a note (optional)" : (x.options ?? []).length ? "Or type your answer" : "Type your answer"} maxLength={1000}
+                              value={answers[i] ?? ""} onChange={e => setAnswers(a => ({ ...a, [i]: e.target.value }))} aria-label={`Answer to item ${i + 1}`} />
+                            <label className={`inline-flex items-center gap-2 border rounded-md px-3 py-2 text-sm cursor-pointer hover:border-black ${upload ? "border-black font-medium" : ""}`}>
+                              <Upload className="w-4 h-4" /> {x.needs === "screenshot" ? "Upload screenshot" : x.needs === "sheet" ? "Upload sheet" : "Attach file"}
+                              <input type="file" accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf" multiple className="hidden" data-testid={`quote-item-file-${i}`}
+                                onChange={e => { const add = Array.from(e.target.files ?? []); setItemFiles(s => ({ ...s, [i]: [...(s[i] ?? []), ...add].slice(0, 5) })); e.target.value = ""; }} />
+                            </label>
+                          </div>
+                          {(itemFiles[i]?.length ?? 0) > 0 && (
+                            <ul className="text-xs mt-2 space-y-1">{itemFiles[i].map((f, j) => (
+                              <li key={j} className="flex items-center gap-2"><span className="truncate">{f.name}</span>
+                                <button type="button" aria-label={`Remove ${f.name}`} onClick={() => setItemFiles(s => ({ ...s, [i]: s[i].filter((_, k) => k !== j) }))}><X className="w-3 h-3" /></button></li>))}
+                            </ul>
+                          )}
+                        </li>);
+                      })}
+                    </ol>
+                  </div>
+                ))}
                 <div className="space-y-2 print:hidden">
                   <label className="inline-flex items-center gap-2 border rounded-md px-3 py-2 text-sm cursor-pointer hover:border-black">
-                    <Upload className="w-4 h-4" /> Attach missing sheets (PDF)
-                    <input type="file" accept="application/pdf,.pdf" multiple className="hidden" data-testid="quote-sheets"
+                    <Upload className="w-4 h-4" /> Attach other sheets or screenshots
+                    <input type="file" accept="image/png,image/jpeg,application/pdf,.png,.jpg,.jpeg,.pdf" multiple className="hidden" data-testid="quote-sheets"
                       onChange={e => { const add = Array.from(e.target.files ?? []); setSheets(s => [...s, ...add].slice(0, 10)); e.target.value = ""; }} />
                   </label>
                   {sheets.length > 0 && (
@@ -287,7 +347,7 @@ export default function QuotePage() {
                 </div>
                 {(q.updatesLeft ?? 0) > 0 ? (
                   <div className="flex flex-wrap items-center gap-3 print:hidden">
-                    <Button onClick={() => send.mutate()} disabled={(!filled.length && !sheets.length) || sheetBytes > 100 * 1024 * 1024 || send.isPending}
+                    <Button onClick={() => send.mutate()} disabled={(!filled.length && !allFiles.length) || sheetBytes > 100 * 1024 * 1024 || send.isPending}
                       className="bg-black text-white hover:bg-black/80" data-testid="quote-send-answers">
                       {send.isPending ? "Sending..." : "Send and update my estimate"}
                     </Button>
@@ -306,6 +366,18 @@ export default function QuotePage() {
             {q.reconciliation && q.reconciliation.totalLb > 0 && (
               <p className="text-sm text-muted-foreground">Steel weight: {q.reconciliation.totalLb.toLocaleString("en-US")} lb ({q.reconciliation.totalTons} tons) —{" "}
                 {q.reconciliation.bySize.map(x => `#${x.size} ${x.totalLb.toLocaleString("en-US")} lb`).join(" · ")}</p>
+            )}
+            {(q.reconciliation?.byPackage?.length ?? 0) > 0 && (
+              <div className="overflow-x-auto border rounded-lg" data-testid="quote-weight-matrix">
+                <table className="w-full text-sm">
+                  <thead className="bg-muted/60 text-left"><tr><th className="p-2 px-3">Steel by package (lb)</th><th className="p-2 text-right">Light bend</th><th className="p-2 text-right">Heavy bend</th>
+                    <th className="p-2 text-right">20' stock</th><th className="p-2 text-right">Straight</th><th className="p-2 text-right">Total lb</th><th className="p-2 px-3 text-right">Tons</th></tr></thead>
+                  <tbody>{q.reconciliation!.byPackage!.map(b => (
+                    <tr key={b.package} className="border-t"><td className="p-2 px-3">{PKG_LABEL[pkgOf(b.package)]}</td>
+                      {[b.LB, b.HB, b.STK, b.STR, b.totalLb].map((n, k) => <td key={k} className="p-2 text-right">{Math.round(n).toLocaleString("en-US")}</td>)}
+                      <td className="p-2 px-3 text-right">{b.tons}</td></tr>))}</tbody>
+                </table>
+              </div>
             )}
             {q.notes?.length > 0 && (
               <div className="border rounded-lg p-4">
