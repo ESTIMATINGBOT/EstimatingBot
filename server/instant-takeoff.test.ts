@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { allowUpload, clientIp, readyEmails, watchAndNotify, quoteLink, takeoffCsv } from "./instant-takeoff";
+import { allowUpload, clientIp, readyEmails, watchAndNotify, watchUpdate, quoteLink, takeoffCsv } from "./instant-takeoff";
 
 const c = { customerName: "Ana <b>", customerEmail: "ana@example.com", customerPhone: "555", projectName: "Shop slab" };
 const tok = "A".repeat(43);
@@ -61,4 +61,31 @@ test("office email carries the standard's label, partial reasons, checks, questi
   assert.match(csv[1], /"Slab, ""long"" way"/);
   assert.match(csv[2], /Concrete/);
   assert.equal((office as any).attachments[0].contentType, "text/csv");
+});
+
+test("answer re-run: customer and office get the update with answers and row changes; no vendor names", async () => {
+  const sent: any[] = [];
+  const transporter = { sendMail: async (m: any) => { sent.push(m); return {}; } } as any;
+  const before = { revision: 1, customerName: "Ana", customerEmail: "ana@example.com", customerPhone: "555", projectName: "Shop slab", priced: { total: 100 } };
+  const after = { ...before, state: "ready", revision: 2, priced: { total: 130, openLines: 0, pricedLines: 3 }, notes: [],
+    report: { topQuestions: [{ question: "Lap length?", options: ["30 in"] }] },
+    changeLog: [{ revision: 2, elementId: "CORNER", description: "Corner bars", fromQty: 8, toQty: 16, fromAmount: 29.6, toAmount: 59.2, reason: "Re-read with 1 customer answer" }] };
+  let n = 0;
+  const fetcher = async () => ({ status: 200, body: ++n < 2 ? { ...before, state: "working" } : after });
+  assert.equal(await watchUpdate(tok, 1, { answers: [{ question: "Corners?", answer: "4 per corner" }], files: ["S2.1.pdf"], comment: "" }, transporter,
+    { intervalMs: 1, maxMs: 1000, fetcher, before }), "updated");
+  assert.deepEqual(sent.map(m => m.to), ["ana@example.com", "Office@RebarConcreteProducts.com"]);
+  assert.match(sent[0].subject, /updated rebar estimate/);
+  assert.match(sent[1].subject, /UPDATED v2.*\$100\.00 → \$130\.00/);
+  assert.match(sent[1].html, /4 per corner/);
+  assert.match(sent[1].html, /S2\.1\.pdf/);
+  assert.match(sent[1].html, /CORNER · Corner bars: 8 → 16/);
+  assert.match(sent[1].html, /Lap length\?/);
+  for (const m of sent) { assert.doesNotMatch(m.html + m.subject + m.from, /gemini|google|website bot/i); }
+  sent.length = 0;
+  const failed = async () => ({ status: 200, body: { ...before, state: "ready", revision: 1, updateFailed: true } });
+  assert.equal(await watchUpdate(tok, 1, { answers: [{ question: "Q", answer: "A" }], files: [], comment: "call me" }, transporter, { intervalMs: 1, maxMs: 1000, fetcher: failed, before }), "needs_review");
+  assert.match(sent[0].subject, /We received your answers/);
+  assert.match(sent[1].subject, /NEEDS REVIEW/);
+  assert.match(sent[1].html, /call me/);
 });

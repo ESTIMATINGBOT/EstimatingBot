@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useParams } from "wouter";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, Printer } from "lucide-react";
+import { AlertCircle, Printer, Upload, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { useToast } from "@/hooks/use-toast";
@@ -13,13 +13,18 @@ type Reconciliation = { title: string; partial: boolean; partialReasons: string[
   bySize: Array<{ size: number; totalLb: number; tons: number }> };
 type Row = { status: "priced" | "needs_quantity" | "not_priced"; basis: string; unitPrice: number | null; billQty: number | null;
   billUnit: string; amount: number | null; reason?: string };
+type Question = string | { question: string; options?: string[]; needs?: "answer" | "sheet"; sheet?: string };
+type Answer = { question: string; answer: string; at?: string };
 type Quote = { state: "working" | "ready" | "failed"; revision: number; projectName: string | null; customerName: string | null;
-  lines: Line[] | null; notes: string[]; reconciliation?: Reconciliation | null; report?: { topQuestions?: string[] } | null; priced: { rows: Row[]; subtotal: number; tax: number; total: number; openLines: number; pricedAt?: string } | null };
+  answers?: Answer[]; updatesLeft?: number; updateFailed?: boolean;
+  lines: Line[] | null; notes: string[]; reconciliation?: Reconciliation | null;
+  report?: { topQuestions?: Question[]; missingReferences?: string[] } | null; priced: { rows: Row[]; subtotal: number; tax: number; total: number; openLines: number; pricedAt?: string } | null };
 
 const API_BASE = "__PORT_5000__".startsWith("__") ? "https://estimatingbot-production.up.railway.app" : "__PORT_5000__";
 const money = (n: number | null | undefined) => n == null ? "—" : `$${n.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 const qtyOf = (l: Line) => (l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? l.pieces : l.quantity) ?? null;
 const unitPrice = (r?: Row) => r?.unitPrice == null ? "—" : `${money(r.unitPrice)}${r.billUnit === "lb" ? "/lb" : ""}`;
+const asQ = (x: Question) => typeof x === "string" ? { question: x, options: [] as string[] } : { options: [], ...x };
 const unitOf = (l: Line) => l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? "pcs" : l.unit || "ea";
 
 function Tags({ l }: { l: Line }) {
@@ -36,6 +41,9 @@ export default function QuotePage() {
   const { toast } = useToast();
   const auth = { Authorization: `Bearer ${token}` };
   const [edits, setEdits] = useState<Record<number, string>>({});
+  const [answers, setAnswers] = useState<Record<number, string>>({});
+  const [sheets, setSheets] = useState<File[]>([]);
+  const [comment, setComment] = useState("");
 
   const quote = useQuery<Quote | null>({
     queryKey: ["instant-quote", token],
@@ -49,7 +57,27 @@ export default function QuotePage() {
   });
   const q = quote.data;
 
-  useEffect(() => { setEdits({}); }, [q?.revision]);
+  useEffect(() => { setEdits({}); setAnswers({}); setSheets([]); setComment(""); }, [q?.revision]);
+  const questions = (q?.report?.topQuestions ?? []).map(asQ).filter(x => x.question);
+  const missing = q?.report?.missingReferences ?? [];
+  const filled = questions.flatMap((x, i) => answers[i]?.trim() ? [{ question: x.question, answer: answers[i].trim() }] : []);
+  const sheetBytes = sheets.reduce((n, f) => n + f.size, 0);
+
+  const send = useMutation({
+    mutationFn: async () => {
+      const form = new FormData();
+      form.set("revision", String(q!.revision));
+      form.set("answers", JSON.stringify(filled));
+      if (comment.trim()) form.set("comment", comment.trim());
+      sheets.forEach(f => form.append("plans", f, f.name));
+      const r = await fetch(`${API_BASE}/api/instant-takeoff/quote/answers`, { method: "POST", headers: auth, body: form });
+      const body = await r.json().catch(() => ({}));
+      if (r.status !== 202) throw new Error(body.error || "Could not send your answers. Please call us.");
+      return body as Quote;
+    },
+    onSuccess: data => { qc.setQueryData(["instant-quote", token], data); window.scrollTo({ top: 0 }); },
+    onError: (e: Error) => toast({ title: "Not sent", description: e.message, variant: "destructive" }),
+  });
 
   const changes = useMemo(() => Object.entries(edits).flatMap(([i, v]) => {
     const idx = Number(i), line = q?.lines?.[idx];
@@ -90,8 +118,10 @@ export default function QuotePage() {
         {quote.isLoading || q?.state === "working" ? (
           <div className="text-center py-16 space-y-4" data-testid="quote-working">
             <span className="w-10 h-10 border-4 border-[#C8D400] border-t-transparent rounded-full animate-spin inline-block" />
-            <h1 className="text-2xl font-bold">Reading your plans...</h1>
-            <p className="text-muted-foreground">Most plan sets take 1–5 minutes. You can leave this page; we'll email you a link when your estimate is ready.</p>
+            <h1 className="text-2xl font-bold">{q?.answers?.length || (q?.revision ?? 0) > 0 ? "Updating your estimate..." : "Reading your plans..."}</h1>
+            <p className="text-muted-foreground">{q?.answers?.length || (q?.revision ?? 0) > 0
+              ? "We're re-reading your plans with your answers. This usually takes a few minutes. You can leave this page; we'll email you when it's ready."
+              : "Most plan sets take 1–5 minutes. You can leave this page; we'll email you a link when your estimate is ready."}</p>
           </div>
         ) : !q || q.state === "failed" || quote.isError ? (
           <div className="text-center py-16 space-y-3" data-testid="quote-failed">
@@ -109,6 +139,11 @@ export default function QuotePage() {
               <Button variant="outline" onClick={() => window.print()} className="print:hidden"><Printer className="w-4 h-4 mr-2" />Print</Button>
             </div>
 
+            {q.updateFailed && (
+              <div className="border border-amber-300 bg-amber-50 rounded-lg p-3 text-sm text-amber-900" data-testid="quote-update-failed">
+                We received your latest answers but couldn't apply them automatically. Our estimating team has them and will send your updated estimate shortly.
+              </div>
+            )}
             {q.reconciliation?.partial && (
               <div className="border border-amber-300 bg-amber-50 rounded-lg p-3 text-sm" data-testid="quote-partial">
                 <div className="font-bold text-amber-900">{q.reconciliation.title}</div>
@@ -134,7 +169,7 @@ export default function QuotePage() {
                         <td className="p-3">
                           <div className="font-medium">{l.description}<Tags l={l} /></div>
                           {r?.basis && <div className="text-xs text-muted-foreground">{r.basis}</div>}
-                          {l.note && <div className="text-xs text-muted-foreground mt-1">Bot note: {l.note}</div>}
+                          {l.note && <div className="text-xs text-muted-foreground mt-1">Estimator note: {l.note}</div>}
                           {r?.status !== "priced" && <div className="text-xs text-amber-800 mt-1">{r?.reason || "Not included in the total."}</div>}
                         </td>
                         <td className="p-3">
@@ -181,7 +216,7 @@ export default function QuotePage() {
                       ) : <span className="text-muted-foreground">{current == null ? "—" : current}</span>}
                       <span className="text-xs text-muted-foreground">{unitOf(l)} × {unitPrice(r)}</span>
                     </div>
-                    {l.note && <div className="text-xs text-muted-foreground">Bot note: {l.note}</div>}
+                    {l.note && <div className="text-xs text-muted-foreground">Estimator note: {l.note}</div>}
                     {r?.status !== "priced" && <div className="text-xs text-amber-800">{r?.reason || "Not included in the total."}</div>}
                   </div>
                 );
@@ -206,10 +241,66 @@ export default function QuotePage() {
               <span className="text-xs text-muted-foreground">Prices are live{q.priced?.pricedAt ? ` as of ${new Date(q.priced.pricedAt).toLocaleString()}` : ""} and may change.</span>
             </div>
 
-            {(q.report?.topQuestions?.length ?? 0) > 0 && (
+            {(questions.length > 0 || missing.length > 0) && (
+              <div className="border-2 border-[#C8D400] rounded-lg p-4 space-y-4" data-testid="quote-needs">
+                <div>
+                  <h2 className="font-semibold text-lg">What we need to finish your estimate</h2>
+                  <p className="text-sm text-muted-foreground">Answer what you can and attach any missing sheets. We'll re-read your plans and update the estimate.</p>
+                </div>
+                {missing.length > 0 && (
+                  <div>
+                    <h3 className="text-sm font-semibold mb-1">Sheets or details we need</h3>
+                    <ul className="list-disc pl-5 text-sm space-y-0.5">{missing.map((m, i) => <li key={i}>{m}</li>)}</ul>
+                  </div>
+                )}
+                {questions.length > 0 && (
+                  <ol className="space-y-4">
+                    {questions.map((x, i) => (
+                      <li key={i} className="text-sm" data-testid={`quote-question-${i}`}>
+                        <div className="font-medium">{i + 1}. {x.question}</div>
+                        {x.needs === "sheet" && x.sheet && <div className="text-xs text-muted-foreground mt-0.5">Or attach: {x.sheet}</div>}
+                        <div className="flex flex-wrap gap-2 mt-2 print:hidden">
+                          {(x.options ?? []).map(o => (
+                            <button key={o} type="button" onClick={() => setAnswers(a => ({ ...a, [i]: a[i] === o ? "" : o }))}
+                              className={`px-3 py-1.5 rounded-full border text-sm ${answers[i] === o ? "bg-[#C8D400] border-[#C8D400] text-black font-semibold" : "border-muted-foreground/30 hover:border-black"}`}>{o}</button>
+                          ))}
+                        </div>
+                        <Input className="mt-2 print:hidden" placeholder={(x.options ?? []).length ? "Or type your answer" : "Type your answer"} maxLength={1000}
+                          value={answers[i] ?? ""} onChange={e => setAnswers(a => ({ ...a, [i]: e.target.value }))} aria-label={`Answer to question ${i + 1}`} />
+                      </li>
+                    ))}
+                  </ol>
+                )}
+                <div className="space-y-2 print:hidden">
+                  <label className="inline-flex items-center gap-2 border rounded-md px-3 py-2 text-sm cursor-pointer hover:border-black">
+                    <Upload className="w-4 h-4" /> Attach missing sheets (PDF)
+                    <input type="file" accept="application/pdf,.pdf" multiple className="hidden" data-testid="quote-sheets"
+                      onChange={e => { const add = Array.from(e.target.files ?? []); setSheets(s => [...s, ...add].slice(0, 10)); e.target.value = ""; }} />
+                  </label>
+                  {sheets.length > 0 && (
+                    <ul className="text-sm space-y-1">{sheets.map((f, i) => (
+                      <li key={i} className="flex items-center gap-2"><span className="truncate">{f.name}</span>
+                        <button type="button" aria-label={`Remove ${f.name}`} onClick={() => setSheets(s => s.filter((_, j) => j !== i))}><X className="w-4 h-4" /></button></li>))}
+                    </ul>
+                  )}
+                  <Input placeholder="Anything else we should know? (optional)" maxLength={4000} value={comment} onChange={e => setComment(e.target.value)} />
+                </div>
+                {(q.updatesLeft ?? 0) > 0 ? (
+                  <div className="flex flex-wrap items-center gap-3 print:hidden">
+                    <Button onClick={() => send.mutate()} disabled={(!filled.length && !sheets.length) || sheetBytes > 100 * 1024 * 1024 || send.isPending}
+                      className="bg-black text-white hover:bg-black/80" data-testid="quote-send-answers">
+                      {send.isPending ? "Sending..." : "Send and update my estimate"}
+                    </Button>
+                    {sheetBytes > 100 * 1024 * 1024 && <span className="text-sm text-red-600">Attachments must total 100 MB or less.</span>}
+                    {changes.length > 0 && <span className="text-xs text-muted-foreground">Unsaved quantity changes above will be replaced when the plans are re-read.</span>}
+                  </div>
+                ) : <p className="text-sm">Call us at <a href="tel:4696317730" className="font-semibold">469-631-7730</a> and we'll finish the rest with you.</p>}
+              </div>
+            )}
+            {(q.answers?.length ?? 0) > 0 && (
               <div className="border rounded-lg p-4">
-                <h2 className="font-semibold mb-2">Questions that could change this estimate</h2>
-                <ol className="list-decimal pl-5 text-sm text-muted-foreground space-y-1">{q.report!.topQuestions!.map((n, i) => <li key={i}>{n}</li>)}</ol>
+                <h2 className="font-semibold mb-2">Your answers</h2>
+                <ul className="text-sm text-muted-foreground space-y-1">{q.answers!.map((a, i) => <li key={i}><span className="text-foreground">{a.question}</span> — {a.answer}</li>)}</ul>
               </div>
             )}
             {q.reconciliation && q.reconciliation.totalLb > 0 && (

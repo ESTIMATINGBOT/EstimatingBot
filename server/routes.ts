@@ -219,7 +219,7 @@ export async function registerRoutes(httpServer: Server, app: Express) {
   });
 
   // Submit plan for bid
-  registerInstantTakeoffRoutes(app);
+  registerInstantTakeoffRoutes(app, getTransporter);
 
   app.post("/api/bids", upload.array("planFile", 20), async (req, res) => {
     const { customerName, customerEmail, customerPhone, projectName, planUrl } = req.body;
@@ -232,7 +232,7 @@ export async function registerRoutes(httpServer: Server, app: Express) {
       return res.status(400).json({ error: "A PDF plan file or link is required" });
     }
 
-    // Instant Takeoff (CoreBuild + Gemini) for direct PDF uploads up to 100 MB. Links and larger sets keep the existing path.
+    // Instant Takeoff (CoreBuild plan reader) for direct PDF uploads up to 100 MB. Links and larger sets keep the existing path.
     const uploadBytes = uploadedFiles.reduce((n, f) => n + f.size, 0);
     if (instantTakeoffEnabled() && uploadedFiles.length > 0 && uploadedFiles.length <= 10 && uploadBytes <= 100 * 1024 * 1024) {
       const cleanup = () => uploadedFiles.forEach(f => fs.promises.unlink(f.path).catch(() => {}));

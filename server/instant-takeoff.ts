@@ -1,9 +1,13 @@
-// Instant Takeoff: forwards website plan uploads to the shared CoreBuild plan-takeoff engine (Gemini reads the plans,
-// CoreBuild prices them at live QBO prices), emails the customer a link to an editable quote, and copies the office.
+// Instant Takeoff: forwards website plan uploads to the shared CoreBuild plan-takeoff engine (the plan reader counts,
+// CoreBuild prices at live QBO prices), emails the customer a link to an editable quote, and copies the office.
+// Customers can answer the estimator's questions and upload missing sheets; the plans are then re-read as a new version.
+// Everything customers and staff see is presented as Rebar Concrete Products' own estimating work.
 // Off unless INSTANT_TAKEOFF=true; when off, /api/bids keeps the existing PDF takeoff path unchanged.
 import type { Express, Request, Response } from "express";
 import express from "express";
 import fs from "fs";
+import os from "os";
+import multer from "multer";
 import type { Transporter } from "nodemailer";
 
 const COREBUILD = () => (process.env.COREBUILD_URL || "https://corebuild-platform-production.up.railway.app").replace(/\/$/, "");
@@ -11,6 +15,9 @@ const PUBLIC_URL = () => (process.env.ESTIMATOR_PUBLIC_URL || "https://estimatin
 const COMPANY_ID = () => process.env.COREBUILD_COMPANY_ID || "1";
 const OFFICE = "Office@RebarConcreteProducts.com";
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
+const OFFICE_FROM = () => `"Rebar Concrete Products Estimating" <${process.env.GMAIL_USER || OFFICE}>`;
+const LABEL = "REBAR CONCRETE PRODUCTS — INDEPENDENT FIRST-PASS BID TAKEOFF — NOT FOR FABRICATION";
+const questionText = (x: any) => typeof x === "string" ? x : String(x?.question ?? "");
 
 export const instantTakeoffEnabled = () => process.env.INSTANT_TAKEOFF === "true";
 
@@ -119,11 +126,11 @@ export function readyEmails(token: string, c: Customer, q: any) {
   const office = {
     to: OFFICE,
     subject: `[Instant Takeoff] ${c.projectName || "Web plans"} — ${c.customerName} — ${money(Number(p.total ?? 0))}${partial ? " — PARTIAL" : ""}${open ? ` (${open} open)` : ""}`,
-    html: `<p style="font-weight:bold;">${esc(q.label || "GEMINI — INDEPENDENT FIRST-PASS BID TAKEOFF — NOT FOR FABRICATION")}</p>
+    html: `<p style="font-weight:bold;">${esc(q.label || LABEL)}</p>
       <h3 style="margin:4px 0;">${esc(title)}</h3>
       <p>${esc(c.customerName)} · ${esc(c.customerEmail)} · ${esc(c.customerPhone)}</p>
       <p>Priced lines: ${Number(p.pricedLines ?? 0)} · Open lines: ${open} · Total ${money(Number(p.total ?? 0))}</p>
-      ${rec ? `<p>Steel (computed by CoreBuild from the rows): <strong>${Number(rec.totalLb).toLocaleString("en-US")} lb · ${rec.totalTons} tons</strong>
+      ${rec ? `<p>Steel (recomputed from the rows): <strong>${Number(rec.totalLb).toLocaleString("en-US")} lb · ${rec.totalTons} tons</strong>
         (calculated ${Number(rec.byCategory?.calculatedLb ?? 0).toLocaleString("en-US")} · allowance ${Number(rec.byCategory?.allowanceLb ?? 0).toLocaleString("en-US")} · waste ${Number(rec.byCategory?.wasteLb ?? 0).toLocaleString("en-US")} lb)</p>
       <table style="border-collapse:collapse;font-size:13px;" cellpadding="4" border="1">
         <tr><th>Size</th><th>lb/ft</th><th>Straight lb</th><th>Fabricated lb</th><th>Total lb</th><th>Tons</th></tr>
@@ -131,7 +138,8 @@ export function readyEmails(token: string, c: Customer, q: any) {
       </table>` : ""}
       ${list("Why this is partial", rec?.partialReasons)}
       ${list("Arithmetic checks that failed (review these rows)", (rec?.checks ?? []).map((x: any) => `Row ${x.line + 1}: ${x.issue}`))}
-      ${list("Top unresolved questions", rep.topQuestions)}
+      ${list("Customer answers on file", (q.answers ?? []).map((a: any) => `${a.question} — ${a.answer}`))}
+      ${list("Top unresolved questions", (rep.topQuestions ?? []).map(questionText))}
       ${list("Largest allowances", (rep.largestAllowances ?? []).map((x: any) => `${x.item}: ${x.lb} lb — ${x.basis}`))}
       ${list("Incomplete packages", rep.incompletePackages)}
       ${list("Check before a firm quote", rep.firmQuoteChecks)}
@@ -140,7 +148,7 @@ export function readyEmails(token: string, c: Customer, q: any) {
       ${list("Listed separately from rebar weight", (rep.separateItems ?? []).map((x: any) => `${x.item}${x.quantity ? ` — ${x.quantity}` : ""}${x.note ? ` (${x.note})` : ""}`))}
       <p>Coverage: ${(rep.coverage ?? []).filter((x: any) => x.status === "COMPLETE").length} of ${(rep.coverage ?? []).length} sheets complete · ${(rep.documentRegister ?? []).length} pages registered.</p>
       <p><a href="${link}">Open the customer's quote</a> (same view the customer sees). The full line-item table is attached as CSV.</p>
-      ${list("Bot notes", q.notes)}`,
+      ${list("Estimating notes", q.notes)}`,
     attachments: [{ filename: `RCP_Takeoff_${(c.projectName || "web_plans").replace(/[^a-zA-Z0-9]+/g, "_").slice(0, 60)}.csv`, content: takeoffCsv(q), contentType: "text/csv" }],
   };
   return { customer, office };
@@ -161,13 +169,13 @@ export async function watchAndNotify(token: string, c: Customer, transporter: Tr
   if (q?.state === "ready") {
     const { customer, office } = readyEmails(token, c, q);
     await transporter.sendMail({ from, ...customer });
-    await transporter.sendMail({ from: `"RCP Website Bot" <${process.env.GMAIL_USER || OFFICE}>`, ...office });
+    await transporter.sendMail({ from: OFFICE_FROM(), ...office });
     return "ready";
   }
   // Failed or timed out: never leave the customer hanging; office follows up manually.
   await transporter.sendMail({ from, to: c.customerEmail, subject: `We received your plans — ${c.projectName || "Your project"}`,
     html: shell(`<p>Hi ${esc(c.customerName)},</p><p>We received your plans. Our estimating team will review them and send your estimate shortly.</p>`) });
-  await transporter.sendMail({ from: `"RCP Website Bot" <${process.env.GMAIL_USER || OFFICE}>`, to: OFFICE,
+  await transporter.sendMail({ from: OFFICE_FROM(), to: OFFICE,
     subject: `[Instant Takeoff FAILED] ${c.projectName || "Web plans"} — ${c.customerName}`,
     html: `<p>The automatic takeoff did not finish (${esc(q?.state ?? "timed out")}). Please run a manual takeoff.</p>
       <p>${esc(c.customerName)} · ${esc(c.customerEmail)} · ${esc(c.customerPhone)} · ${esc(c.projectName)}</p>
@@ -175,8 +183,50 @@ export async function watchAndNotify(token: string, c: Customer, transporter: Tr
   return q?.state ?? "timeout";
 }
 
+type Answer = { question: string; answer: string };
+
+/** After a customer sends answers or sheets: wait for the re-read, then email the customer and office. */
+export async function watchUpdate(token: string, fromRevision: number, sent: { answers: Answer[]; files: string[]; comment: string },
+  transporter: Transporter, opts: { intervalMs?: number; maxMs?: number; fetcher?: typeof fetchQuote; before?: any } = {}) {
+  const { intervalMs = 15_000, maxMs = 45 * 60_000, fetcher = fetchQuote, before } = opts;
+  const started = Date.now();
+  let q: any = null;
+  while (Date.now() - started < maxMs) {
+    await new Promise(r => setTimeout(r, intervalMs));
+    const res = await fetcher(token).catch(() => null);
+    if (res?.status === 200 && res.body?.state && res.body.state !== "working") { q = res.body; break; }
+  }
+  const c: Customer = { customerName: q?.customerName ?? before?.customerName ?? "", customerEmail: q?.customerEmail ?? before?.customerEmail ?? "",
+    customerPhone: q?.customerPhone ?? before?.customerPhone ?? "", projectName: q?.projectName ?? before?.projectName ?? "" };
+  const what = `${list("Customer answers", sent.answers.map(a => `${a.question} — ${a.answer}`))}
+    ${sent.files.length ? list("Sheets uploaded", sent.files) : ""}${sent.comment ? `<p><strong>Customer comment:</strong> ${esc(sent.comment)}</p>` : ""}`;
+  if (q?.state === "ready" && q.revision > fromRevision) {
+    const { customer, office } = readyEmails(token, c, q);
+    const was = Number(before?.priced?.total ?? NaN), now = Number(q.priced?.total ?? 0);
+    const changes = (q.changeLog ?? []).filter((e: any) => e.revision === q.revision).map((e: any) =>
+      `${e.elementId ? `${e.elementId} · ` : ""}${e.description}: ${e.fromQty ?? "—"} → ${e.toQty ?? "—"}${e.fromAmount != null || e.toAmount != null ? ` (${e.fromAmount == null ? "—" : money(e.fromAmount)} → ${e.toAmount == null ? "—" : money(e.toAmount)})` : ""} — ${e.reason}`);
+    if (c.customerEmail) await transporter.sendMail({ from: `"Rebar Concrete Products" <${process.env.GMAIL_USER || OFFICE}>`, ...customer,
+      subject: `Your updated rebar estimate — ${c.projectName || "Your project"}`,
+      html: customer.html.replace("Your instant estimate for", "We updated your estimate with your answers. Your estimate for") });
+    await transporter.sendMail({ from: OFFICE_FROM(), ...office,
+      subject: `[Instant Takeoff UPDATED v${q.revision}] ${c.projectName || "Web plans"} — ${c.customerName}${Number.isFinite(was) ? ` — ${money(was)} → ${money(now)}` : ` — ${money(now)}`}`,
+      html: `<h3>Customer sent answers — estimate re-read as version ${q.revision}</h3>${what}${list("What changed", changes)}<hr/>${office.html}` });
+    return "updated";
+  }
+  // Failed or timed out: the previous version stays; the office finishes it with the customer's answers.
+  if (c.customerEmail) await transporter.sendMail({ from: `"Rebar Concrete Products" <${process.env.GMAIL_USER || OFFICE}>`, to: c.customerEmail,
+    subject: `We received your answers — ${c.projectName || "Your project"}`,
+    html: shell(`<p>Hi ${esc(c.customerName)},</p><p>Thanks — we received your answers. Our estimating team will update your estimate and send it to you shortly.</p>`) });
+  await transporter.sendMail({ from: OFFICE_FROM(), to: OFFICE,
+    subject: `[Instant Takeoff UPDATE NEEDS REVIEW] ${c.projectName || "Web plans"} — ${c.customerName}`,
+    html: `<p>The customer sent answers, but the estimate could not be updated automatically (${esc(q?.state ?? "timed out")}). Please update it manually.</p>
+      <p>${esc(c.customerName)} · ${esc(c.customerEmail)} · ${esc(c.customerPhone)}</p>${what}<p><a href="${quoteLink(token)}">Open the customer's quote</a></p>` });
+  return q ? "needs_review" : "timeout";
+}
+
 /** Browser-facing quote endpoints. The token travels in the Authorization header, never in a server URL. */
-export function registerInstantTakeoffRoutes(app: Express) {
+export function registerInstantTakeoffRoutes(app: Express, transporter?: () => Transporter) {
+  const answerUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 100 * 1024 * 1024, files: 10, fields: 10, fieldSize: 40_000 } });
   const tokenOf = (req: Request) => {
     const t = (req.get("authorization") || "").replace(/^Bearer\s+/i, "");
     return TOKEN.test(t) ? t : null;
@@ -197,5 +247,29 @@ export function registerInstantTakeoffRoutes(app: Express) {
       await relay(res, await fetch(`${COREBUILD()}/api/plan-takeoff/quote`, {
         method: "POST", headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" }, body: JSON.stringify(req.body ?? {}) }));
     } catch { res.status(503).json({ error: "Estimate service is unavailable. Please try again shortly." }); }
+  });
+  app.post("/api/instant-takeoff/quote/answers", answerUpload.array("plans", 10), async (req, res) => {
+    const files = (req.files as Express.Multer.File[] | undefined) ?? [];
+    const cleanup = () => files.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
+    res.set("Cache-Control", "no-store");
+    const t = tokenOf(req); if (!t) { cleanup(); return res.sendStatus(404); }
+    if (!allowUpload(clientIp(req))) { cleanup(); return res.status(429).json({ error: "Too many updates. Please try again in a few minutes." }); }
+    let answers: Answer[] = [];
+    try { answers = JSON.parse(String(req.body?.answers ?? "[]")); } catch { cleanup(); return res.status(400).json({ error: "Answers could not be read." }); }
+    const comment = String(req.body?.comment ?? "").slice(0, 4000);
+    try {
+      const before = (await fetchQuote(t)).body;
+      const form = new FormData();
+      form.set("revision", String(req.body?.revision ?? ""));
+      form.set("answers", JSON.stringify(answers));
+      if (comment) form.set("comment", comment);
+      for (const f of files) form.append("plans", new Blob([await fs.promises.readFile(f.path)], { type: "application/pdf" }), f.originalname);
+      const r = await fetch(`${COREBUILD()}/api/plan-takeoff/quote/answers`, { method: "POST", body: form, headers: { Authorization: `Bearer ${t}`, ...partnerHeaders() } });
+      const text = await r.text();
+      res.status(r.status).type("application/json").send(text || "{}");
+      if (r.status === 202 && transporter) watchUpdate(t, Number(before?.revision ?? 0), { answers, files: files.map(f => f.originalname), comment }, transporter(), { before })
+        .then(s => console.log(`[INSTANT] update ${before?.projectName || "web plans"}: ${s}`)).catch(e => console.error("[INSTANT] update notify failed:", e?.message));
+    } catch { if (!res.headersSent) res.status(503).json({ error: "Estimate service is unavailable. Please try again shortly." }); }
+    finally { cleanup(); }
   });
 }
