@@ -18,8 +18,11 @@ const COMPANY_ID = () => process.env.COREBUILD_COMPANY_ID || "1";
 const OFFICE = "Office@RebarConcreteProducts.com";
 const TOKEN = /^[A-Za-z0-9_-]{43}$/;
 const OFFICE_FROM = () => `"Rebar Concrete Products Estimating" <${process.env.GMAIL_USER || OFFICE}>`;
-const LABEL = "REBAR CONCRETE PRODUCTS — INDEPENDENT FIRST-PASS BID TAKEOFF — NOT FOR FABRICATION";
-const questionText = (x: any) => typeof x === "string" ? x : String(x?.question ?? "");
+const LABEL = "RCP BID-STAGE TAKEOFF — NOT FOR FABRICATION";
+const questionText = (x: any) => typeof x === "string" ? x : [x?.package && x.package !== "other" ? `[Pkg ${x.package}]` : "",
+  x?.needs === "screenshot" ? "SCREENSHOT:" : x?.needs === "sheet" ? "UPLOAD SHEET:" : "", String(x?.question ?? ""),
+  x?.instructions ? `— ${x.instructions}` : "", x?.impactLb ? `(≈ ${Math.round(x.impactLb).toLocaleString("en-US")} lb)` : ""].filter(Boolean).join(" ");
+const PKG_LABEL: Record<string, string> = { "1A": "1A Building Foundation & Slab", "1B": "1B Masonry (CMU)", "2": "2 Sitework", other: "Other" };
 
 export const instantTakeoffEnabled = () => process.env.INSTANT_TAKEOFF === "true";
 
@@ -176,15 +179,19 @@ const shell = (inner: string) => `
 const csvCell = (v: unknown) => { const t = v == null ? "" : String(v); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
 /** RCP line-item table (estimating standard section 7) as CSV, from the stored takeoff rows. */
 export function takeoffCsv(q: any): string {
-  const head = ["Element_ID", "Building_Area_Level", "Element_Type", "Source_Sheet_Detail_Revision", "Input_Status", "Category", "Occurrences",
-    "Pieces_Per_Occurrence", "Project_Total_Pieces", "Bar_Size", "Grade", "Length_Per_Piece_ft", "Net_LF", "Calculated_Lap_Hook_Anchorage_LF",
-    "Allowance_LF", "Total_lb", "Kind", "Price_Status", "Unit_Price", "Amount", "Assumptions_Questions"];
+  const head = ["Package", "Element_ID", "Category", "Description", "Occurrences", "Qty_Per_Occ", "Total_Qty", "Bar_Size", "Bend_Type", "Length_ft",
+    "Total_LF", "Unit_lb_ft", "Total_lb", "Status", "Source_Note", "Price_Status", "Unit_Price", "Amount"];
+  const unitLb: Record<number, number> = { 3: 0.376, 4: 0.668, 5: 1.043, 6: 1.502, 7: 2.044, 8: 2.67, 9: 3.4, 10: 4.303, 11: 5.313 };
   const rows = (q.lines ?? []).map((l: any, i: number) => {
     const r = q.priced?.rows?.[i] ?? {};
+    const bar = l.kind === "stock_rebar" || l.kind === "fabricated_rebar";
     const len = l.kind === "stock_rebar" ? l.lengthFt : l.kind === "fabricated_rebar" ? Math.round(l.developedInches / 12 * 1000) / 1000 : null;
-    const pcs = l.kind === "stock_rebar" || l.kind === "fabricated_rebar" ? l.pieces : l.quantity;
-    return [l.elementId, l.area, l.description, l.source, l.inputStatus, l.category, l.occurrences, l.piecesPerOccurrence, pcs,
-      l.size ? `#${l.size}` : null, l.grade, len, l.netLF, l.lapHookLF, l.allowanceLF, l.totalLb, l.kind, r.status, r.unitPrice, r.amount, l.note];
+    const pcs = bar ? l.pieces : l.quantity;
+    const lf = bar && pcs != null && len != null ? Math.round(pcs * len * 10) / 10 : null;
+    const lb = lf != null && unitLb[l.size] ? Math.round(lf * unitLb[l.size]) : l.totalLb ?? null;
+    const status = l.category === "allowance" ? "Allowance" : l.inputStatus === "UNRESOLVED" ? "RFI" : l.inputStatus ?? "";
+    return [PKG_LABEL[l.package] ?? "", l.elementId, l.area ? `${l.area} ${l.category ?? ""}`.trim() : l.category, l.description, l.occurrences, l.piecesPerOccurrence, pcs,
+      l.size ? `#${l.size}` : null, l.bendType, len, lf, bar ? unitLb[l.size] : null, lb, status, [l.source, l.note].filter(Boolean).join(" — "), r.status, r.unitPrice, r.amount];
   });
   return [head, ...rows].map(r => r.map(csvCell).join(",")).join("\r\n") + "\r\n";
 }
@@ -226,7 +233,11 @@ export function readyEmails(token: string, c: Customer, q: any) {
       ${list("Why this is partial", rec?.partialReasons)}
       ${list("Arithmetic checks that failed (review these rows)", (rec?.checks ?? []).map((x: any) => `Row ${x.line + 1}: ${x.issue}`))}
       ${list("Customer answers on file", (q.answers ?? []).map((a: any) => `${a.question} — ${a.answer}`))}
-      ${list("Top unresolved questions", (rep.topQuestions ?? []).map(questionText))}
+      ${rec?.byPackage?.length ? `<table style="border-collapse:collapse;font-size:13px;margin-top:8px;" cellpadding="4" border="1">
+        <tr><th>Package</th><th>LB</th><th>HB</th><th>STK</th><th>STR</th><th>Total lb</th><th>Tons</th></tr>
+        ${rec.byPackage.map((x: any) => `<tr><td>${esc(PKG_LABEL[x.package] ?? x.package)}</td><td>${x.LB}</td><td>${x.HB}</td><td>${x.STK}</td><td>${x.STR}</td><td>${x.totalLb}</td><td>${x.tons}</td></tr>`).join("")}
+      </table>` : ""}
+      ${list("Customer checklist (ranked by weight impact)", (rep.topQuestions ?? []).map(questionText))}
       ${list("Largest allowances", (rep.largestAllowances ?? []).map((x: any) => `${x.item}: ${x.lb} lb — ${x.basis}`))}
       ${list("Incomplete packages", rep.incompletePackages)}
       ${list("Check before a firm quote", rep.firmQuoteChecks)}
@@ -313,7 +324,7 @@ export async function watchUpdate(token: string, fromRevision: number, sent: { a
 
 /** Browser-facing quote endpoints. The token travels in the Authorization header, never in a server URL. */
 export function registerInstantTakeoffRoutes(app: Express, transporter?: () => Transporter) {
-  const answerUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 100 * 1024 * 1024, files: 10, fields: 10, fieldSize: 40_000 } });
+  const answerUpload = multer({ dest: os.tmpdir(), limits: { fileSize: 100 * 1024 * 1024, files: 20, fields: 10, fieldSize: 64_000 } });
   const tokenOf = (req: Request) => {
     const t = (req.get("authorization") || "").replace(/^Bearer\s+/i, "");
     return TOKEN.test(t) ? t : null;
@@ -335,7 +346,7 @@ export function registerInstantTakeoffRoutes(app: Express, transporter?: () => T
         method: "POST", headers: { Authorization: `Bearer ${t}`, "Content-Type": "application/json" }, body: JSON.stringify(req.body ?? {}) }));
     } catch { res.status(503).json({ error: "Estimate service is unavailable. Please try again shortly." }); }
   });
-  app.post("/api/instant-takeoff/quote/answers", answerUpload.array("plans", 10), async (req, res) => {
+  app.post("/api/instant-takeoff/quote/answers", answerUpload.array("plans", 20), async (req, res) => {
     const files = (req.files as Express.Multer.File[] | undefined) ?? [];
     const cleanup = () => files.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
     res.set("Cache-Control", "no-store");
@@ -351,7 +362,7 @@ export function registerInstantTakeoffRoutes(app: Express, transporter?: () => T
       form.set("answers", JSON.stringify(answers));
       if (comment) form.set("comment", comment);
       // openAsBlob streams from disk, so large sets aren't held in memory.
-  for (const f of files) form.append("plans", await fs.openAsBlob(f.path, { type: "application/pdf" }), f.originalname);
+      for (const f of files) form.append("plans", await fs.openAsBlob(f.path, { type: /^image\/(png|jpeg)$/.test(f.mimetype) ? f.mimetype : "application/pdf" }), f.originalname);
       const r = await fetch(`${COREBUILD()}/api/plan-takeoff/quote/answers`, { method: "POST", body: form, headers: { Authorization: `Bearer ${t}`, ...partnerHeaders() } });
       const text = await r.text();
       res.status(r.status).type("application/json").send(text || "{}");

@@ -49,15 +49,16 @@ test("office email carries the standard's label, partial reasons, checks, questi
     reconciliation: { partial: true, title: "PARTIAL QUANTIFIED BUDGET — EXCLUDES LISTED UNRESOLVED SCOPE", partialReasons: ["1 line(s) are not priced."],
       checks: [{ line: 0, issue: "short" }], bySize: [{ size: 4, unitLbFt: 0.668, straightLb: 133.6, fabricatedLb: 0, totalLb: 133.6, tons: 0.067 }],
       byCategory: { calculatedLb: 133.6, allowanceLb: 0, wasteLb: 0 }, totalLb: 133.6, totalTons: 0.067 },
-    report: { topQuestions: ["Corner bars 2 or 4?"], coverage: [{ sheet: "S1", status: "COMPLETE" }], documentRegister: [{}] }, notes: [],
+    report: { topQuestions: ["Corner bars 2 or 4?", { question: "Dowel schedule unreadable", needs: "screenshot", package: "1A", instructions: "Zoom in on S3.1 dowel schedule", impactLb: 4200 }], coverage: [{ sheet: "S1", status: "COMPLETE" }], documentRegister: [{}] }, notes: [],
   };
   const { customer, office } = readyEmails(tok, c, q);
   assert.match(customer.html, /PARTIAL QUANTIFIED BUDGET/);
   assert.match(office.subject, /PARTIAL/);
-  for (const re of [/NOT FOR FABRICATION/, /1 line\(s\) are not priced/, /Row 1: short/, /Corner bars 2 or 4\?/, /133\.6 lb/, /1 of 1 sheets complete/]) assert.match(office.html, re);
+  for (const re of [/NOT FOR FABRICATION/, /1 line\(s\) are not priced/, /Row 1: short/, /Corner bars 2 or 4\?/, /\[Pkg 1A\] SCREENSHOT: Dowel schedule unreadable — Zoom in on S3.1 dowel schedule \(≈ 4,200 lb\)/, /133\.6 lb/, /1 of 1 sheets complete/]) assert.match(office.html, re);
   const csv = takeoffCsv(q).split("\r\n");
-  assert.match(csv[0], /^Element_ID,Building_Area_Level,Element_Type/);
-  assert.equal(csv[1].split(",")[0], "SOG-1");
+  assert.match(csv[0], /^Package,Element_ID,Category,Description,Occurrences,Qty_Per_Occ,Total_Qty,Bar_Size,Bend_Type,Length_ft,Total_LF,Unit_lb_ft,Total_lb,Status,Source_Note/);
+  assert.equal(csv[1].split(",")[1], "SOG-1");
+  assert.match(csv[1], /,10,#4,,20,200,0\.668,134,DERIVED,/);
   assert.match(csv[1], /"Slab, ""long"" way"/);
   assert.match(csv[2], /Concrete/);
   assert.equal((office as any).attachments[0].contentType, "text/csv");
