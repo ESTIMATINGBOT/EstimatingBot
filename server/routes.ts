@@ -10,6 +10,7 @@ import http from "http";
 import { spawn, execSync } from "child_process";
 import nodemailer from "nodemailer";
 import { storage } from "./storage";
+import { allowUpload, clientIp, instantTakeoffEnabled, registerInstantTakeoffRoutes, startInstantTakeoff, watchAndNotify } from "./instant-takeoff";
 
 // ── EMAIL CONFIG ────────────────────────────────────────────────────────────
 // Uses Gmail SMTP via env vars: GMAIL_USER, GMAIL_APP_PASSWORD
@@ -218,6 +219,8 @@ export async function registerRoutes(httpServer: Server, app: Express) {
   });
 
   // Submit plan for bid
+  registerInstantTakeoffRoutes(app, getTransporter);
+
   app.post("/api/bids", upload.array("planFile", 20), async (req, res) => {
     const { customerName, customerEmail, customerPhone, projectName, planUrl } = req.body;
     const uploadedFiles = (req.files as Express.Multer.File[]) || [];
@@ -227,6 +230,29 @@ export async function registerRoutes(httpServer: Server, app: Express) {
     }
     if (uploadedFiles.length === 0 && !planUrl) {
       return res.status(400).json({ error: "A PDF plan file or link is required" });
+    }
+
+    // Instant Takeoff (CoreBuild plan reader) for direct PDF uploads up to 100 MB. Links and larger sets keep the existing path.
+    const uploadBytes = uploadedFiles.reduce((n, f) => n + f.size, 0);
+    if (instantTakeoffEnabled() && uploadedFiles.length > 0 && uploadedFiles.length <= 10 && uploadBytes <= 100 * 1024 * 1024) {
+      const cleanup = () => uploadedFiles.forEach(f => fs.promises.unlink(f.path).catch(() => {}));
+      if (!allowUpload(clientIp(req))) {
+        cleanup();
+        return res.status(429).json({ error: "Too many plan uploads. Please try again in a few minutes." });
+      }
+      const customer = { customerName, customerEmail, customerPhone, projectName: projectName || "" };
+      try {
+        const quoteToken = await startInstantTakeoff(uploadedFiles, customer);
+        cleanup();
+        res.json({ quoteToken, status: "processing" });
+        watchAndNotify(quoteToken, customer, getTransporter())
+          .then(state => console.log(`[INSTANT] ${projectName || "web plans"}: ${state}`))
+          .catch(e => console.error("[INSTANT] notify failed:", e?.message));
+        return;
+      } catch (e: any) {
+        // CoreBuild unavailable: fall through to the existing takeoff so the customer is never turned away.
+        console.error("[INSTANT] start failed, using existing takeoff:", e?.message);
+      }
     }
 
     const fileLabel = uploadedFiles.length > 1
@@ -1298,7 +1324,7 @@ CONCRETE CONSTRUCTION EXPERT KNOWLEDGE
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━
 You are an expert in concrete construction. Answer technical questions accurately and practically.
 
-REBAR: Grade 60 (ASTM A615) is standard. Cover: footings 3", slabs 3/4"–1.5", walls 3/4"–2", columns 1.5". Lap splice: ~24–40 bar diameters. Temperature/shrinkage: 0.0018×b×h (Grade 60).
+REBAR: Grade 60 (ASTM A615) is standard. RCP STOCK GRADES: #3 and #4 rebar come in Grade 40 or Grade 60 at the same price. #5 and larger (#5, #6, #7, #8 and up) are Grade 60 ONLY; there is no Grade 40 option. Quote and describe #5 and larger as Grade 60. If a customer asks for Grade 40 in #5 or larger, say it is only available in Grade 60 and offer Grade 60. Cover: footings 3", slabs 3/4"–1.5", walls 3/4"–2", columns 1.5". Lap splice: ~24–40 bar diameters. Temperature/shrinkage: 0.0018×b×h (Grade 60).
 
 CONCRETE MIX: 2500 psi=light residential; 3000 psi=standard residential/commercial; 4000 psi=commercial/high-traffic; 5000+ psi=structural columns. Cure minimum 7 days moist. Short load fee applies to orders of 5 yd³ or less ($350). Concrete truck delivery fee = ceil(yards÷10)×$70 applies to ALL orders of 6+ yd³ with no upper limit.
 CONCRETE ROUNDING RULE (CRITICAL): Always round UP to the nearest WHOLE yard. NEVER round to a half yard. 1.23 yd³ = 2 yards. 3.7 yd³ = 4 yards. 7.41 yd³ = 8 yards, NOT 7.5 yards. Use Math.ceil() behavior.

@@ -5,6 +5,7 @@ import { queryClient } from "@/lib/queryClient";
 import { Toaster } from "@/components/ui/toaster";
 import HomePage from "@/pages/home";
 import ThankYouPage from "@/pages/thank-you";
+import QuotePage from "@/pages/quote";
 import NotFound from "@/pages/not-found";
 
 export default function App() {
@@ -14,6 +15,7 @@ export default function App() {
         <Switch>
           <Route path="/" component={HomePage} />
           <Route path="/thank-you/:bidId" component={ThankYouPage} />
+          <Route path="/quote/:token" component={QuotePage} />
           <Route component={NotFound} />
         </Switch>
       </Router>

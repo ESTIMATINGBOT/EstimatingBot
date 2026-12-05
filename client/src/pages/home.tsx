@@ -146,7 +146,8 @@ export default function HomePage() {
       return res.json();
     },
     onSuccess: (data) => {
-      navigate(`/thank-you/${data.bidId}`);
+      if (data.quoteToken) navigate(`/quote/${data.quoteToken}`);
+      else navigate(`/thank-you/${data.bidId}`);
     },
     onError: (err: Error) => {
       toast({ title: "Submission failed", description: err.message, variant: "destructive" });
