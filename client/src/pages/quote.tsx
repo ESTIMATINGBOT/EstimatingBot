@@ -140,8 +140,8 @@ export default function QuotePage() {
             <span className="w-10 h-10 border-4 border-[#C8D400] border-t-transparent rounded-full animate-spin inline-block" />
             <h1 className="text-2xl font-bold">{q?.answers?.length || (q?.revision ?? 0) > 0 ? "Updating your estimate..." : "Reading your plans..."}</h1>
             <p className="text-muted-foreground">{q?.answers?.length || (q?.revision ?? 0) > 0
-              ? "We're re-reading your plans with your answers. This usually takes a few minutes. You can leave this page; we'll email you when it's ready."
-              : "Most plan sets take 1–5 minutes. You can leave this page; we'll email you a link when your estimate is ready."}</p>
+              ? "We're re-reading your plans with your answers. This usually takes 5–15 minutes. You can leave this page; we'll email you when it's ready."
+              : "We read every structural sheet up close and double-check the takeoff, so most plan sets take 5–15 minutes. You can leave this page; we'll email you a link when your estimate is ready."}</p>
           </div>
         ) : !q || q.state === "failed" || quote.isError ? (
           <div className="text-center py-16 space-y-3" data-testid="quote-failed">
